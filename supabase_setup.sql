@@ -1,39 +1,126 @@
 -- =============================================================================
--- ForkCount Complete Supabase Schema & Account Restoration Script
--- Run this once in your Supabase SQL Editor:
+-- ForkCount Non-Destructive Supabase Schema, Grants & RLS Setup Script
+-- Run in Supabase SQL Editor:
 -- https://supabase.com/dashboard/project/pyiljwilbxgkrkynmejg/sql/new
+--
+-- RULES ENFORCED:
+-- - Does NOT drop or recreate any existing tables.
+-- - Does NOT delete any data or existing accounts.
+-- - Uses CREATE TABLE IF NOT EXISTS + ALTER TABLE ADD COLUMN IF NOT EXISTS.
 -- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- 1. Core Application Tables
+-- 1. Schema-level privileges
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+
+-- 2. public.profiles (matches exact 20-column schema)
 CREATE TABLE IF NOT EXISTS public.profiles (
-  id text PRIMARY KEY,
-  username text UNIQUE,
-  name text,
+  id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  username text UNIQUE NOT NULL,
   email text,
-  signup_method text DEFAULT 'email',
-  is_dev boolean DEFAULT false,
-  signup_complete boolean DEFAULT true,
-  country text DEFAULT 'US',
-  gender text DEFAULT '',
-  age integer DEFAULT 0,
-  height_cm numeric DEFAULT 0,
-  current_weight_kg numeric DEFAULT 0,
-  goal_weight_kg numeric DEFAULT 0,
+  name text,
+  gender text,
+  age integer,
+  height_cm numeric,
+  current_weight_kg numeric,
+  goal_weight_kg numeric,
   body_fat_percent numeric,
-  fitness_level text DEFAULT 'intermediate',
-  activity_level text DEFAULT 'moderate',
-  goal text DEFAULT 'maintain',
-  target_calories integer DEFAULT 2000,
-  macro_target jsonb,
-  restrictions jsonb DEFAULT '[]'::jsonb,
-  unit_system text DEFAULT 'metric',
-  theme_mode text DEFAULT 'dark',
+  fitness_level text,
+  activity_level text,
+  goal text,
+  target_calories integer,
+  country text,
+  diet text DEFAULT 'none',
+  exclusions text[] DEFAULT '{}',
+  is_dev boolean DEFAULT false,
   created_at timestamptz DEFAULT now(),
-  updated_at timestamptz DEFAULT now()
+  last_login timestamptz
 );
 
+-- Ensure any missing columns exist without dropping or recreating public.profiles
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS username text;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS email text;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS name text;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS gender text;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS age integer;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS height_cm numeric;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS current_weight_kg numeric;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS goal_weight_kg numeric;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS body_fat_percent numeric;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS fitness_level text;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS activity_level text;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS goal text;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS target_calories integer;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS country text;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS diet text DEFAULT 'none';
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS exclusions text[] DEFAULT '{}';
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS is_dev boolean DEFAULT false;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS created_at timestamptz DEFAULT now();
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_login timestamptz;
+
+-- Grant required table-level privileges (fixes 42501 permission denied for table profiles)
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.profiles TO authenticated, service_role;
+
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "own profile read" ON public.profiles;
+CREATE POLICY "own profile read" ON public.profiles
+  FOR SELECT TO authenticated USING ((select auth.uid()) = id);
+
+DROP POLICY IF EXISTS "own profile insert" ON public.profiles;
+CREATE POLICY "own profile insert" ON public.profiles
+  FOR INSERT TO authenticated WITH CHECK ((select auth.uid()) = id);
+
+DROP POLICY IF EXISTS "own profile update" ON public.profiles;
+CREATE POLICY "own profile update" ON public.profiles
+  FOR UPDATE TO authenticated USING ((select auth.uid()) = id);
+
+DROP POLICY IF EXISTS "own profile delete" ON public.profiles;
+CREATE POLICY "own profile delete" ON public.profiles
+  FOR DELETE TO authenticated USING ((select auth.uid()) = id);
+
+-- Automatically insert a profile row on auth.users signup (works even when email confirmation is enabled)
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_username text;
+BEGIN
+  v_username := COALESCE(
+    NULLIF(btrim(NEW.raw_user_meta_data->>'username'), ''),
+    split_part(COALESCE(NEW.email, NEW.id::text), '@', 1)
+  );
+
+  INSERT INTO public.profiles (
+    id, username, email, name, diet, exclusions, is_dev, created_at, last_login
+  )
+  VALUES (
+    NEW.id,
+    lower(v_username),
+    NEW.email,
+    COALESCE(NULLIF(btrim(NEW.raw_user_meta_data->>'name'), ''), v_username),
+    'none',
+    '{}',
+    COALESCE((NEW.raw_user_meta_data->>'isDev')::boolean, false),
+    now(),
+    now()
+  )
+  ON CONFLICT (id) DO NOTHING;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
+-- 3. Remaining 6 Required Application Tables in public schema
 CREATE TABLE IF NOT EXISTS public.diary_entries (
   id text PRIMARY KEY,
   user_id text NOT NULL,
@@ -90,232 +177,105 @@ CREATE TABLE IF NOT EXISTS public.community_posts (
   reply_count integer DEFAULT 0,
   created_at timestamptz DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS idx_community_posts_user_id ON public.community_posts(user_id);
 
-CREATE TABLE IF NOT EXISTS public.security_events (
-  id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
-  event_type text,
-  user_email text,
-  ip text,
-  summary text,
-  metadata jsonb,
-  created_at timestamptz DEFAULT now()
-);
+-- 4. Table-level Grants & Row Level Security for the 6 tables
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  public.diary_entries,
+  public.water_entries,
+  public.exercise_entries,
+  public.weight_entries,
+  public.plans,
+  public.community_posts
+TO authenticated, service_role;
 
--- 2. Row Level Security Policies
-ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+GRANT SELECT ON TABLE public.community_posts TO anon;
+
 ALTER TABLE public.diary_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.water_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.exercise_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.weight_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.plans ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.community_posts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.security_events ENABLE ROW LEVEL SECURITY;
 
 DO $$
 DECLARE
   tbl text;
 BEGIN
   FOREACH tbl IN ARRAY ARRAY[
-    'profiles',
     'diary_entries',
     'water_entries',
     'exercise_entries',
     'weight_entries',
-    'plans',
-    'community_posts',
-    'security_events'
+    'plans'
   ]
   LOOP
-    EXECUTE format('DROP POLICY IF EXISTS "Allow app access on %I" ON public.%I', tbl, tbl);
+    EXECUTE format('DROP POLICY IF EXISTS "own %s read" ON public.%I', tbl, tbl);
     EXECUTE format(
-      'CREATE POLICY "Allow app access on %I" ON public.%I FOR ALL TO anon, authenticated USING (true) WITH CHECK (true)',
+      'CREATE POLICY "own %s read" ON public.%I FOR SELECT TO authenticated USING ((select auth.uid())::text = user_id)',
+      tbl, tbl
+    );
+
+    EXECUTE format('DROP POLICY IF EXISTS "own %s insert" ON public.%I', tbl, tbl);
+    EXECUTE format(
+      'CREATE POLICY "own %s insert" ON public.%I FOR INSERT TO authenticated WITH CHECK ((select auth.uid())::text = user_id)',
+      tbl, tbl
+    );
+
+    EXECUTE format('DROP POLICY IF EXISTS "own %s update" ON public.%I', tbl, tbl);
+    EXECUTE format(
+      'CREATE POLICY "own %s update" ON public.%I FOR UPDATE TO authenticated USING ((select auth.uid())::text = user_id)',
+      tbl, tbl
+    );
+
+    EXECUTE format('DROP POLICY IF EXISTS "own %s delete" ON public.%I', tbl, tbl);
+    EXECUTE format(
+      'CREATE POLICY "own %s delete" ON public.%I FOR DELETE TO authenticated USING ((select auth.uid())::text = user_id)',
       tbl, tbl
     );
   END LOOP;
 END $$;
 
--- 3. Seed Confirmed Dev Account ("ForkCount dev" / password: "flies123") + Restored "housefly" Account in Supabase Auth
-DO $$
-DECLARE
-  dev_uid uuid := '545648c7-5e38-44fc-adc5-373e0b3e5e18';
-  dev_email text := 'forkcount.dev@forkcount.app';
-  housefly_uid uuid := '545648c7-5e38-44fc-adc5-373e0b3e5e19';
-  housefly_email text := 'housefly@mail2world.com';
-  pw_hash text := extensions.crypt('flies123', extensions.gen_salt('bf'));
-BEGIN
-  -- Clean up any unconfirmed duplicate email if present under a different id
-  DELETE FROM auth.identities WHERE user_id IN (
-    SELECT id FROM auth.users WHERE email IN (dev_email, housefly_email) AND id NOT IN (dev_uid, housefly_uid)
-  );
-  DELETE FROM auth.users WHERE email IN (dev_email, housefly_email) AND id NOT IN (dev_uid, housefly_uid);
+DROP POLICY IF EXISTS "community_posts read" ON public.community_posts;
+CREATE POLICY "community_posts read" ON public.community_posts
+  FOR SELECT TO anon, authenticated USING (true);
 
-  -- Upsert "ForkCount dev" in auth.users
-  INSERT INTO auth.users (
-    instance_id, id, aud, role, email, encrypted_password,
-    email_confirmed_at, raw_app_meta_data, raw_user_meta_data,
-    created_at, updated_at,
-    confirmation_token, email_change, email_change_token_new, recovery_token,
-    email_change_token_current, phone_change, phone_change_token, reauthentication_token,
-    is_sso_user, is_anonymous
-  ) VALUES (
-    '00000000-0000-0000-0000-000000000000',
-    dev_uid,
-    'authenticated',
-    'authenticated',
-    dev_email,
-    pw_hash,
-    now(),
-    '{"provider":"email","providers":["email"]}'::jsonb,
-    '{"username":"forkcount dev","name":"ForkCount dev","isDev":true}'::jsonb,
-    now(),
-    now(),
-    '', '', '', '', '', '', '', '',
-    false, false
-  )
-  ON CONFLICT (id) DO UPDATE SET
-    email = EXCLUDED.email,
-    encrypted_password = EXCLUDED.encrypted_password,
-    email_confirmed_at = COALESCE(auth.users.email_confirmed_at, now()),
-    raw_user_meta_data = EXCLUDED.raw_user_meta_data,
-    updated_at = now();
+DROP POLICY IF EXISTS "own community_posts insert" ON public.community_posts;
+CREATE POLICY "own community_posts insert" ON public.community_posts
+  FOR INSERT TO authenticated WITH CHECK ((select auth.uid())::text = user_id);
 
-  INSERT INTO auth.identities (
-    id, user_id, identity_data, provider, provider_id, last_sign_in_at, created_at, updated_at
-  ) VALUES (
-    dev_uid,
-    dev_uid,
-    jsonb_build_object('sub', dev_uid::text, 'email', dev_email, 'email_verified', true, 'phone_verified', false),
-    'email',
-    dev_uid::text,
-    now(),
-    now(),
-    now()
-  )
-  ON CONFLICT (provider_id, provider) DO UPDATE SET
-    identity_data = EXCLUDED.identity_data,
-    updated_at = now();
+DROP POLICY IF EXISTS "own community_posts update" ON public.community_posts;
+CREATE POLICY "own community_posts update" ON public.community_posts
+  FOR UPDATE TO authenticated USING ((select auth.uid())::text = user_id);
 
-  -- Upsert "housefly" restored account in auth.users (password also set to flies123)
-  INSERT INTO auth.users (
-    instance_id, id, aud, role, email, encrypted_password,
-    email_confirmed_at, raw_app_meta_data, raw_user_meta_data,
-    created_at, updated_at,
-    confirmation_token, email_change, email_change_token_new, recovery_token,
-    email_change_token_current, phone_change, phone_change_token, reauthentication_token,
-    is_sso_user, is_anonymous
-  ) VALUES (
-    '00000000-0000-0000-0000-000000000000',
-    housefly_uid,
-    'authenticated',
-    'authenticated',
-    housefly_email,
-    pw_hash,
-    now(),
-    '{"provider":"email","providers":["email"]}'::jsonb,
-    '{"username":"housefly","name":"N","isDev":true}'::jsonb,
-    now(),
-    now(),
-    '', '', '', '', '', '', '', '',
-    false, false
-  )
-  ON CONFLICT (id) DO UPDATE SET
-    email = EXCLUDED.email,
-    encrypted_password = EXCLUDED.encrypted_password,
-    email_confirmed_at = COALESCE(auth.users.email_confirmed_at, now()),
-    raw_user_meta_data = EXCLUDED.raw_user_meta_data,
-    updated_at = now();
+DROP POLICY IF EXISTS "own community_posts delete" ON public.community_posts;
+CREATE POLICY "own community_posts delete" ON public.community_posts
+  FOR DELETE TO authenticated USING ((select auth.uid())::text = user_id);
 
-  INSERT INTO auth.identities (
-    id, user_id, identity_data, provider, provider_id, last_sign_in_at, created_at, updated_at
-  ) VALUES (
-    housefly_uid,
-    housefly_uid,
-    jsonb_build_object('sub', housefly_uid::text, 'email', housefly_email, 'email_verified', true, 'phone_verified', false),
-    'email',
-    housefly_uid::text,
-    now(),
-    now(),
-    now()
-  )
-  ON CONFLICT (provider_id, provider) DO UPDATE SET
-    identity_data = EXCLUDED.identity_data,
-    updated_at = now();
-END $$;
-
--- 4. Seed Profiles & Restored Logs in public schema
+-- 5. Backfill profile rows for existing auth.users accounts if missing (never deletes or overwrites user data)
 INSERT INTO public.profiles (
-  id, username, name, email, signup_method, is_dev, signup_complete,
-  gender, age, height_cm, current_weight_kg, goal_weight_kg,
-  fitness_level, activity_level, goal, target_calories, theme_mode
-) VALUES
-  (
-    '545648c7-5e38-44fc-adc5-373e0b3e5e18',
-    'forkcount dev',
-    'ForkCount dev',
-    'forkcount.dev@forkcount.app',
-    'email',
-    true,
-    true,
-    'female',
-    43,
-    165,
-    79.6,
-    65,
-    'intermediate',
-    'moderate',
-    'lose_normal',
-    1750,
-    'dark'
-  ),
-  (
-    '545648c7-5e38-44fc-adc5-373e0b3e5e19',
-    'housefly',
-    'N',
-    'housefly@mail2world.com',
-    'email',
-    true,
-    true,
-    'female',
-    43,
-    165,
-    79.6,
-    65,
-    'intermediate',
-    'moderate',
-    'lose_normal',
-    1750,
-    'light'
-  )
-ON CONFLICT (id) DO UPDATE SET
-  username = EXCLUDED.username,
-  name = EXCLUDED.name,
-  email = EXCLUDED.email,
-  is_dev = true,
-  signup_complete = true,
-  updated_at = now();
-
--- Seed restored weight & diary entries for both accounts
-INSERT INTO public.weight_entries (id, user_id, date, weight_kg)
-VALUES
-  ('wt_restored_dev_1', '545648c7-5e38-44fc-adc5-373e0b3e5e18', '2026-09-30', 79.6),
-  ('wt_restored_hf_1', '545648c7-5e38-44fc-adc5-373e0b3e5e19', '2026-09-30', 79.6)
+  id, username, email, name, gender, age, height_cm, current_weight_kg, goal_weight_kg,
+  fitness_level, activity_level, goal, target_calories, diet, exclusions, is_dev
+)
+SELECT
+  u.id,
+  COALESCE(NULLIF(lower(btrim(u.raw_user_meta_data->>'username')), ''), split_part(u.email, '@', 1)),
+  u.email,
+  COALESCE(NULLIF(btrim(u.raw_user_meta_data->>'name'), ''), split_part(u.email, '@', 1)),
+  CASE WHEN u.email IN ('forkcount.dev@forkcount.app', 'housefly@mail2world.com') THEN 'female' ELSE NULL END,
+  CASE WHEN u.email IN ('forkcount.dev@forkcount.app', 'housefly@mail2world.com') THEN 43 ELSE NULL END,
+  CASE WHEN u.email IN ('forkcount.dev@forkcount.app', 'housefly@mail2world.com') THEN 165 ELSE NULL END,
+  CASE WHEN u.email IN ('forkcount.dev@forkcount.app', 'housefly@mail2world.com') THEN 79.6 ELSE NULL END,
+  CASE WHEN u.email IN ('forkcount.dev@forkcount.app', 'housefly@mail2world.com') THEN 65 ELSE NULL END,
+  CASE WHEN u.email IN ('forkcount.dev@forkcount.app', 'housefly@mail2world.com') THEN 'intermediate' ELSE NULL END,
+  CASE WHEN u.email IN ('forkcount.dev@forkcount.app', 'housefly@mail2world.com') THEN 'moderate' ELSE NULL END,
+  CASE WHEN u.email IN ('forkcount.dev@forkcount.app', 'housefly@mail2world.com') THEN 'lose_normal' ELSE NULL END,
+  CASE WHEN u.email IN ('forkcount.dev@forkcount.app', 'housefly@mail2world.com') THEN 1750 ELSE NULL END,
+  'none',
+  '{}',
+  COALESCE((u.raw_user_meta_data->>'isDev')::boolean, u.email IN ('forkcount.dev@forkcount.app', 'housefly@mail2world.com'))
+FROM auth.users u
 ON CONFLICT (id) DO NOTHING;
 
-INSERT INTO public.diary_entries (id, user_id, date, items)
-VALUES
-  (
-    '545648c7-5e38-44fc-adc5-373e0b3e5e18_2026-10-03',
-    '545648c7-5e38-44fc-adc5-373e0b3e5e18',
-    '2026-10-03',
-    '[{"id":"food_17b73481-1551-4ee2-9f32-1347f6328134","date":"2026-10-03","mealType":"breakfast","name":"Banana","calories":89,"carbs":22.8,"fat":0.3,"protein":1.1,"serving":"100g total","source":"manual"}]'::jsonb
-  ),
-  (
-    '545648c7-5e38-44fc-adc5-373e0b3e5e19_2026-10-03',
-    '545648c7-5e38-44fc-adc5-373e0b3e5e19',
-    '2026-10-03',
-    '[{"id":"food_17b73481-1551-4ee2-9f32-1347f6328134","date":"2026-10-03","mealType":"breakfast","name":"Banana","calories":89,"carbs":22.8,"fat":0.3,"protein":1.1,"serving":"100g total","source":"manual"}]'::jsonb
-  )
-ON CONFLICT (id) DO NOTHING;
-
--- Refresh PostgREST schema cache immediately
+-- Refresh PostgREST schema cache
 NOTIFY pgrst, 'reload schema';

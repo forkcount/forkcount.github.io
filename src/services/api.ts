@@ -28,12 +28,100 @@ import { decipherFoodText, decipherExerciseText } from '../utils/localAiEngine.j
 import { formatLocalDate, addDaysLocal } from '../utils/dateUtils.js';
 import { getClientDeviceFingerprint } from '../utils/validation.js';
 import { generateWeekPlanFromMealDb, isLegacyNonMealDbPlan } from '../utils/mealDbPlanner.js';
+import { hasCompleteProfileStats, calculateFormulaCalorieTarget } from '../utils/nutritionMath.js';
 
 const TOKEN_KEY = 'forkcount_session_token';
 const GUEST_KEY = 'forkcount_guest_id';
 const USER_EMAIL_KEY = 'forkcount_user_email';
 const OFFLINE_CACHE_KEY = 'forkcount_local_cache_v2';
 export const DEV_DEVICE_KEY = 'forkcount_dev_device';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isUuid(value?: string | null): boolean {
+  return Boolean(value && UUID_RE.test(String(value).trim()));
+}
+
+const KNOWN_DIETS: Record<string, string> = {
+  vegetarian: 'Vegetarian',
+  vegan: 'Vegan',
+  pescatarian: 'Pescatarian',
+  halal: 'Halal',
+  kosher: 'Kosher'
+};
+
+function normalizeDietProfileFields(input: {
+  diet?: string | null;
+  exclusions?: string[] | null;
+  restrictions?: string[] | null;
+  preferRestrictionsSource?: boolean;
+}): { diet: string; exclusions: string[]; restrictions: string[] } {
+  let resolvedDiet = String(input.diet || '').trim().toLowerCase();
+  if (!KNOWN_DIETS[resolvedDiet]) {
+    resolvedDiet = resolvedDiet === 'none' || !resolvedDiet ? 'none' : resolvedDiet;
+  }
+
+  const exclusionsSet = new Set<string>();
+  if (Array.isArray(input.exclusions)) {
+    for (const ex of input.exclusions) {
+      const clean = String(ex || '').trim();
+      if (!clean || clean.toLowerCase() === 'none') continue;
+      if (KNOWN_DIETS[clean.toLowerCase()]) {
+        if (resolvedDiet === 'none') resolvedDiet = clean.toLowerCase();
+      } else {
+        exclusionsSet.add(clean);
+      }
+    }
+  }
+
+  if (Array.isArray(input.restrictions)) {
+    if (input.preferRestrictionsSource) {
+      let dietFromRestrictions = 'none';
+      const nextEx = new Set<string>();
+      for (const r of input.restrictions) {
+        const clean = String(r || '').trim();
+        if (!clean || clean.toLowerCase() === 'none') continue;
+        const lower = clean.toLowerCase();
+        if (KNOWN_DIETS[lower]) {
+          dietFromRestrictions = lower;
+        } else {
+          nextEx.add(clean);
+        }
+      }
+      resolvedDiet = dietFromRestrictions;
+      exclusionsSet.clear();
+      nextEx.forEach((v) => exclusionsSet.add(v));
+    } else {
+      for (const r of input.restrictions) {
+        const clean = String(r || '').trim();
+        if (!clean || clean.toLowerCase() === 'none') continue;
+        const lower = clean.toLowerCase();
+        if (KNOWN_DIETS[lower]) {
+          if (resolvedDiet === 'none') resolvedDiet = lower;
+        } else {
+          exclusionsSet.add(clean);
+        }
+      }
+    }
+  }
+
+  const exclusions = Array.from(exclusionsSet);
+  const restrictions: string[] = [];
+  if (resolvedDiet && resolvedDiet !== 'none') {
+    restrictions.push(KNOWN_DIETS[resolvedDiet] || resolvedDiet);
+  }
+  for (const ex of exclusions) {
+    if (!restrictions.some((r) => r.toLowerCase() === ex.toLowerCase())) {
+      restrictions.push(ex);
+    }
+  }
+
+  return {
+    diet: resolvedDiet || 'none',
+    exclusions,
+    restrictions
+  };
+}
 
 function cleanUndefinedForSupabase(obj: any): any {
   if (obj === undefined) return null;
@@ -54,6 +142,12 @@ function cleanUndefinedForSupabase(obj: any): any {
 async function safeUpsert(table: string, data: any) {
   try {
     const cleaned = cleanUndefinedForSupabase(data);
+    if (table === 'profiles' && !isUuid(cleaned?.id)) {
+      return cleaned;
+    }
+    if (table !== 'profiles' && cleaned?.user_id && String(cleaned.user_id).startsWith('guest')) {
+      return cleaned;
+    }
     const { error } = await supabase.from(table).upsert(cleaned);
     if (error) {
       console.warn(`Supabase upsert warning on ${table}:`, error.message);
@@ -148,6 +242,9 @@ export function getEmptyClientProfile(name: string = '', username: string = ''):
     goalWeightKg: 0,
     dailyActivity: '',
     goalSpeed: '',
+    diet: 'none',
+    exclusions: [],
+    restrictions: [],
     unitSystem: 'metric',
     pinnedWhy: '',
     themeMode: 'dark',
@@ -441,7 +538,7 @@ class ApiService {
       try {
         const { data: prof } = await supabase
           .from('profiles')
-          .select('email, signup_method')
+          .select('email')
           .eq('email', targetEmail)
           .maybeSingle();
         profileData = prof;
@@ -451,7 +548,7 @@ class ApiService {
       try {
         const { data: prof } = await supabase
           .from('profiles')
-          .select('email, signup_method')
+          .select('email')
           .eq('username', cleanUsername)
           .maybeSingle();
         if (prof?.email) {
@@ -535,7 +632,7 @@ class ApiService {
       this.activeUnsubscribe = null;
     }
     const userId = this.token;
-    if (!userId || userId.startsWith('guest_')) return;
+    if (!userId || !isUuid(userId)) return;
 
     try {
       const channel = supabase
@@ -655,12 +752,29 @@ class ApiService {
       (RESTORED_DB.profiles as any)?.[`usr_${activeId}`] ||
       (isDevAccountId ? (RESTORED_DB.profiles as any)?.['usr_545648c7-5e38-44fc-adc5-373e0b3e5e18'] : undefined);
 
-    // 2. Try reading from Supabase profiles if possible
+    // 2. Try reading from Supabase profiles if possible (only when activeId is a valid UUID)
     let userProfile: any = null;
-    try {
-      const { data } = await supabase.from('profiles').select('*').eq('id', activeId).maybeSingle();
-      userProfile = data;
-    } catch {}
+    if (isUuid(activeId)) {
+      try {
+        const { data } = await supabase.from('profiles').select('*').eq('id', activeId).maybeSingle();
+        userProfile = data;
+      } catch {}
+      if (!userProfile && sessionUser && (sessionUser.user_metadata?.username || sessionUser.email)) {
+        const fallbackUsername = String(
+          sessionUser.user_metadata?.username || sessionUser.email?.split('@')[0] || 'user'
+        ).toLowerCase();
+        safeUpsert('profiles', {
+          id: activeId,
+          username: fallbackUsername,
+          email: sessionUser.email || null,
+          name: sessionUser.user_metadata?.name || sessionUser.user_metadata?.full_name || fallbackUsername,
+          diet: 'none',
+          exclusions: [],
+          is_dev: isDevAccountId,
+          last_login: new Date().toISOString()
+        }).catch(() => {});
+      }
+    }
 
     // 3. Try reading from server /api/profile if we have an active non-guest token
     if (!isGuest && !userProfile && (!cachedUser?.profile?.name || !cachedUser?.profile?.username)) {
@@ -715,20 +829,79 @@ class ApiService {
       cachedUser?.isDev ||
       isDevAccountId
     );
-    const finalProfile: UserProfile = {
+
+    const resolvedAge = Number(baseProf?.age ?? 0);
+    const resolvedHeightCm = Number(baseProf?.heightCm ?? baseProf?.height_cm ?? baseProf?.height ?? 0);
+    const resolvedCurrentWeightKg = Number(
+      baseProf?.currentWeightKg ?? baseProf?.current_weight_kg ?? baseProf?.currentWeight ?? 0
+    );
+    const resolvedGoalWeightKg = Number(
+      baseProf?.goalWeightKg ?? baseProf?.goal_weight_kg ?? baseProf?.goalWeight ?? 0
+    );
+    const rawBodyFat = baseProf?.bodyFatPercent ?? baseProf?.body_fat_percent;
+    const resolvedBodyFatPercent =
+      rawBodyFat != null && Number(rawBodyFat) > 0 ? Number(rawBodyFat) : undefined;
+    const resolvedGender = (baseProf?.gender ?? '') as UserProfile['gender'];
+    const resolvedFitnessLevel = (baseProf?.fitnessLevel ?? baseProf?.fitness_level ?? '') as UserProfile['fitnessLevel'];
+    const resolvedDailyActivity = (baseProf?.dailyActivity ??
+      baseProf?.activity_level ??
+      baseProf?.activity ??
+      '') as UserProfile['dailyActivity'];
+    const rawGoalVal = String(baseProf?.goalSpeed ?? baseProf?.goal ?? '');
+    const resolvedGoalSpeed: UserProfile['goalSpeed'] =
+      rawGoalVal === 'lose'
+        ? 'lose_normal'
+        : rawGoalVal === 'gain'
+          ? 'gain_normal'
+          : (rawGoalVal as UserProfile['goalSpeed']);
+    const resolvedBaseGoal =
+      baseProf?.goal && ['lose', 'maintain', 'gain', 'recomp'].includes(String(baseProf.goal))
+        ? String(baseProf.goal)
+        : resolvedGoalSpeed.startsWith('lose')
+          ? 'lose'
+          : resolvedGoalSpeed.startsWith('gain')
+            ? 'gain'
+            : resolvedGoalSpeed || '';
+
+    const normalizedDiet = normalizeDietProfileFields({
+      diet: baseProf?.diet ?? cachedUser?.profile?.diet,
+      exclusions: baseProf?.exclusions ?? cachedUser?.profile?.exclusions,
+      restrictions: baseProf?.restrictions ?? cachedUser?.profile?.restrictions
+    });
+
+    const rawStoredTarget = baseProf?.targetCalories ?? baseProf?.target_calories;
+    const parsedStoredTarget =
+      rawStoredTarget != null && Number(rawStoredTarget) > 0 ? Math.round(Number(rawStoredTarget)) : undefined;
+
+    const hasStatsInRow =
+      resolvedAge >= 13 &&
+      resolvedHeightCm > 0 &&
+      resolvedCurrentWeightKg > 0 &&
+      resolvedGoalWeightKg > 0 &&
+      Boolean(resolvedGender) &&
+      Boolean(resolvedDailyActivity) &&
+      Boolean(resolvedGoalSpeed || resolvedBaseGoal);
+
+    const draftProfile: UserProfile = {
       ...getEmptyClientProfile(resolvedName, resolvedUsername || 'user'),
-      ...(baseProf || {}),
-      age: baseProf?.age ?? 0,
-      gender: baseProf?.gender ?? '',
-      heightCm: Number(baseProf?.heightCm ?? baseProf?.height_cm ?? baseProf?.height ?? 0),
-      currentWeightKg: Number(baseProf?.currentWeightKg ?? baseProf?.current_weight_kg ?? baseProf?.currentWeight ?? 0),
-      goalWeightKg: Number(baseProf?.goalWeightKg ?? baseProf?.goal_weight_kg ?? baseProf?.goalWeight ?? 0),
-      fitnessLevel: baseProf?.fitnessLevel ?? baseProf?.fitness_level ?? 'intermediate',
-      dailyActivity: baseProf?.dailyActivity ?? baseProf?.activity_level ?? baseProf?.activity ?? 'moderate',
-      goalSpeed: baseProf?.goalSpeed ?? baseProf?.goal ?? 'maintain',
-      targetCalories: Number(baseProf?.targetCalories ?? baseProf?.target_calories ?? 2000),
-      signupComplete: resolvedIsDev ? true : Boolean(baseProf?.signupComplete ?? baseProf?.signup_complete ?? false),
-      restrictions: baseProf?.restrictions ?? [],
+      ...(cachedUser?.profile || {}),
+      country: baseProf?.country ?? cachedUser?.profile?.country ?? '',
+      age: resolvedAge,
+      gender: resolvedGender,
+      heightCm: resolvedHeightCm,
+      currentWeightKg: resolvedCurrentWeightKg,
+      goalWeightKg: resolvedGoalWeightKg,
+      bodyFatPercent: resolvedBodyFatPercent,
+      fitnessLevel: resolvedFitnessLevel,
+      dailyActivity: resolvedDailyActivity,
+      goalSpeed: resolvedGoalSpeed,
+      goal: resolvedBaseGoal,
+      diet: normalizedDiet.diet,
+      exclusions: normalizedDiet.exclusions,
+      restrictions: normalizedDiet.restrictions,
+      signupComplete: resolvedIsDev
+        ? true
+        : Boolean(baseProf?.signupComplete ?? cachedUser?.profile?.signupComplete ?? hasStatsInRow),
       name: resolvedName,
       username: resolvedUsername,
       email:
@@ -736,8 +909,17 @@ class ApiService {
         sessionUser?.email ||
         cachedUser?.email ||
         (isGuest ? '' : `${resolvedUsername || 'user'}@forkcount.app`),
-      signup_method: baseProf?.signup_method || cachedUser?.signup_method,
+      signup_method: cachedUser?.signup_method,
       isDev: resolvedIsDev
+    };
+
+    const computedTarget =
+      parsedStoredTarget ??
+      (hasCompleteProfileStats(draftProfile) ? calculateFormulaCalorieTarget(draftProfile) : undefined);
+
+    const finalProfile: UserProfile = {
+      ...draftProfile,
+      targetCalories: computedTarget
     };
 
     const finalStats: UserStats = cachedUser?.stats || {
@@ -844,21 +1026,22 @@ class ApiService {
       updatedAt: Date.now()
     };
 
-    try {
-      await safeUpsert('profiles', {
-        id: userId,
-        username: cleanUsername,
-        name: cleanUsername,
-        email: realEmail,
-        signup_method: 'email',
-        target_calories: defaultProf.targetCalories || 2000,
-        updated_at: new Date().toISOString()
-      });
-    } catch (err) {
-      console.warn('Profile upsert notice:', err);
-    }
-
     if (data.session) {
+      try {
+        await safeUpsert('profiles', {
+          id: userId,
+          username: cleanUsername,
+          name: cleanUsername,
+          email: realEmail,
+          diet: 'none',
+          exclusions: [],
+          is_dev: false,
+          last_login: new Date().toISOString()
+        });
+      } catch (err) {
+        console.warn('Profile upsert notice:', err);
+      }
+
       this.localCache.users[userId] = userDoc;
       saveLocalCache(this.localCache);
       this.setToken(userId, false, rememberMe);
@@ -873,7 +1056,20 @@ class ApiService {
         needsEmailVerification: false
       };
     } else {
-      // Returns no session and no error -> email confirmation required
+      // Email confirmation required -> session is null on client; sync via backend service role if available
+      this.localCache.users[userId] = userDoc;
+      saveLocalCache(this.localCache);
+      fetch('/api/auth/sync-signup-profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: userId,
+          username: cleanUsername,
+          email: realEmail,
+          name: cleanUsername
+        })
+      }).catch(() => {});
+
       return {
         userId,
         username: cleanUsername,
@@ -943,25 +1139,27 @@ class ApiService {
         isDev: true
       };
 
-      safeUpsert('profiles', {
-        id: devUserId,
-        username: 'forkcount dev',
-        name: 'ForkCount dev',
-        email,
-        signup_method: 'email',
-        is_dev: true,
-        signup_complete: true,
-        gender: devProfile.gender,
-        age: devProfile.age,
-        height_cm: devProfile.heightCm,
-        current_weight_kg: devProfile.currentWeightKg,
-        goal_weight_kg: devProfile.goalWeightKg,
-        fitness_level: devProfile.fitnessLevel,
-        activity_level: devProfile.dailyActivity,
-        goal: devProfile.goalSpeed,
-        target_calories: devProfile.targetCalories || 1750,
-        updated_at: new Date().toISOString()
-      }).catch(() => {});
+      if (isUuid(devUserId)) {
+        safeUpsert('profiles', {
+          id: devUserId,
+          username: 'forkcount dev',
+          name: 'ForkCount dev',
+          email,
+          is_dev: true,
+          gender: devProfile.gender,
+          age: devProfile.age,
+          height_cm: devProfile.heightCm,
+          current_weight_kg: devProfile.currentWeightKg,
+          goal_weight_kg: devProfile.goalWeightKg,
+          fitness_level: devProfile.fitnessLevel,
+          activity_level: devProfile.dailyActivity,
+          goal: devProfile.goalSpeed,
+          target_calories: devProfile.targetCalories || 1750,
+          diet: devProfile.diet || 'none',
+          exclusions: devProfile.exclusions || [],
+          last_login: new Date().toISOString()
+        }).catch(() => {});
+      }
 
       // 3. Also sync backend session if local Express server is running
       fetch('/api/auth/login', {
@@ -1038,11 +1236,6 @@ class ApiService {
       // Supabase table profiles may not exist yet
     }
 
-    if (profileData && (profileData.signup_method === 'google' || profileData.signup_method === 'facebook')) {
-      const provider = profileData.signup_method === 'google' ? 'Google' : 'Facebook';
-      throw new Error(`This account uses ${provider} login. Use the button above instead.`);
-    }
-
     // 2. Try Supabase auth
     let authSucceeded = false;
     let authUser: any = null;
@@ -1078,7 +1271,7 @@ class ApiService {
 
     if (authSucceeded && authUser) {
       const uId = authUser.id;
-      if (!profileData) {
+      if (!profileData && isUuid(uId)) {
         try {
           const { data: p } = await supabase.from('profiles').select('*').eq('id', uId).maybeSingle();
           profileData = p;
@@ -1092,25 +1285,92 @@ class ApiService {
         authUser.email === 'forkcount.dev@forkcount.app' ||
         authUser.email === 'housefly@mail2world.com'
       );
+
+      if (isUuid(uId)) {
+        if (!profileData) {
+          const fallbackUname = (username || (authUser.email || emailToUse).split('@')[0] || 'user').toLowerCase();
+          safeUpsert('profiles', {
+            id: uId,
+            username: fallbackUname,
+            email: authUser.email || emailToUse,
+            name: authUser.user_metadata?.name || username || fallbackUname,
+            diet: 'none',
+            exclusions: [],
+            is_dev: isDevMeta,
+            last_login: new Date().toISOString()
+          }).catch(() => {});
+        } else {
+          supabase
+            .from('profiles')
+            .update({ last_login: new Date().toISOString() })
+            .eq('id', uId)
+            .then(() => {}, () => {});
+        }
+      }
       const restoredBase = isDevMeta
         ? (RESTORED_DB.profiles as any)?.['usr_545648c7-5e38-44fc-adc5-373e0b3e5e18'] || {}
         : {};
+      const normDiet = normalizeDietProfileFields({
+        diet: profileData?.diet ?? restoredBase.diet,
+        exclusions: profileData?.exclusions ?? restoredBase.exclusions,
+        restrictions: restoredBase.restrictions
+      });
+      const rawGoalVal = String(profileData?.goal ?? restoredBase.goalSpeed ?? restoredBase.goal ?? '');
+      const mappedGoalSpeed: UserProfile['goalSpeed'] =
+        rawGoalVal === 'lose'
+          ? 'lose_normal'
+          : rawGoalVal === 'gain'
+            ? 'gain_normal'
+            : (rawGoalVal as UserProfile['goalSpeed']);
+      const rawTargetCal = profileData?.target_calories ?? restoredBase.targetCalories;
+      const parsedTargetCal =
+        rawTargetCal != null && Number(rawTargetCal) > 0 ? Math.round(Number(rawTargetCal)) : undefined;
+      const hasStats =
+        Number(profileData?.age ?? restoredBase.age ?? 0) >= 13 &&
+        Number(profileData?.height_cm ?? restoredBase.heightCm ?? 0) > 0 &&
+        Number(profileData?.current_weight_kg ?? restoredBase.currentWeightKg ?? 0) > 0 &&
+        Number(profileData?.goal_weight_kg ?? restoredBase.goalWeightKg ?? 0) > 0;
+
+      const builtProf: UserProfile = {
+        ...getEmptyClientProfile(profileData?.name || authUser.user_metadata?.name || username, username),
+        ...restoredBase,
+        name: profileData?.name || authUser.user_metadata?.name || restoredBase.name || username,
+        username,
+        email: authUser.email || emailToUse,
+        country: profileData?.country || restoredBase.country || '',
+        age: Number(profileData?.age ?? restoredBase.age ?? 0),
+        gender: (profileData?.gender ?? restoredBase.gender ?? '') as UserProfile['gender'],
+        heightCm: Number(profileData?.height_cm ?? restoredBase.heightCm ?? 0),
+        currentWeightKg: Number(profileData?.current_weight_kg ?? restoredBase.currentWeightKg ?? 0),
+        goalWeightKg: Number(profileData?.goal_weight_kg ?? restoredBase.goalWeightKg ?? 0),
+        bodyFatPercent:
+          profileData?.body_fat_percent != null ? Number(profileData.body_fat_percent) : restoredBase.bodyFatPercent,
+        fitnessLevel: (profileData?.fitness_level ?? restoredBase.fitnessLevel ?? '') as UserProfile['fitnessLevel'],
+        dailyActivity: (profileData?.activity_level ?? restoredBase.dailyActivity ?? '') as UserProfile['dailyActivity'],
+        goalSpeed: mappedGoalSpeed,
+        goal: mappedGoalSpeed.startsWith('lose')
+          ? 'lose'
+          : mappedGoalSpeed.startsWith('gain')
+            ? 'gain'
+            : mappedGoalSpeed || '',
+        diet: normDiet.diet,
+        exclusions: normDiet.exclusions,
+        restrictions: normDiet.restrictions,
+        targetCalories: parsedTargetCal,
+        isDev: isDevMeta,
+        signupComplete: isDevMeta ? true : hasStats
+      };
+      if (!builtProf.targetCalories && hasCompleteProfileStats(builtProf)) {
+        builtProf.targetCalories = calculateFormulaCalorieTarget(builtProf);
+      }
+
       const cached = this.localCache.users[uId] || {
         userId: uId,
         username,
         email: authUser.email || emailToUse,
         isGuest: false,
         isDev: isDevMeta,
-        profile: {
-          ...getEmptyClientProfile(profileData?.name || authUser.user_metadata?.name || username, username),
-          ...restoredBase,
-          name: profileData?.name || authUser.user_metadata?.name || restoredBase.name || username,
-          username,
-          email: authUser.email || emailToUse,
-          targetCalories: Number(profileData?.target_calories || restoredBase.targetCalories || 2000),
-          isDev: isDevMeta,
-          signupComplete: isDevMeta ? true : Boolean(profileData?.signup_complete)
-        },
+        profile: builtProf,
         stats: {
           currentStreak: 0,
           longestStreak: 0,
@@ -1121,6 +1381,7 @@ class ApiService {
           averageDailyCalories: 0
         }
       };
+      cached.profile = { ...cached.profile, ...builtProf };
 
       this.localCache.users[uId] = cached;
       saveLocalCache(this.localCache);
@@ -1283,14 +1544,8 @@ class ApiService {
       updatedAt: Date.now()
     };
 
-    try {
-      await safeUpsert('profiles', {
-        id: userId,
-        username: userDoc.username,
-        name: name || userDoc.username,
-        updated_at: new Date().toISOString()
-      });
-    } catch {}
+    this.localCache.users[userId] = userDoc;
+    saveLocalCache(this.localCache);
 
     this.setToken(userId, false, rememberMe);
     localStorage.setItem(USER_EMAIL_KEY, cleanEmail);
@@ -1406,13 +1661,6 @@ class ApiService {
 
       seededMealsCount += dayItems.length;
       this.localCache.diary[dateStr] = dayItems;
-      safeUpsert('diary_entries', {
-        id: `${userId}_${dateStr}`,
-        user_id: userId,
-        date: dateStr,
-        items: dayItems,
-        updated_at: new Date(d.getTime()).toISOString()
-      }).catch(() => {});
 
       const weightVal = Math.round((78.5 - (6 - i) * 0.1) * 10) / 10;
       const wDoc: WeightRecord = {
@@ -1423,22 +1671,6 @@ class ApiService {
         createdAt: d.getTime()
       };
       seededWeights.push(wDoc);
-      safeUpsert('weight_entries', {
-        id: `wt_seed_${i}`,
-        user_id: userId,
-        date: dateStr,
-        weight_kg: weightVal,
-        created_at: new Date(d.getTime()).toISOString()
-      }).catch(() => {});
-
-      safeUpsert('water_entries', {
-        id: `${userId}_${dateStr}`,
-        user_id: userId,
-        date: dateStr,
-        glasses: 8,
-        target: 8,
-        updated_at: new Date(d.getTime()).toISOString()
-      }).catch(() => {});
     }
 
     if (!this.localCache.weights) this.localCache.weights = {};
@@ -1446,7 +1678,6 @@ class ApiService {
     saveLocalCache(this.localCache);
 
     // Compute stats from the actual 7 seeded days
-    const computedDays = 7;
     const computedStreak = 7; // exactly 7 consecutive days ending today
     const computedXp = seededMealsCount * 10 + seededWeights.length * 15 + computedStreak * 20;
 
@@ -1470,16 +1701,6 @@ class ApiService {
       createdAt: Date.now() - 7 * 86400000,
       updatedAt: Date.now()
     };
-
-    try {
-      await safeUpsert('profiles', {
-        id: userId,
-        username: 'alex_m',
-        name: 'Alex Mercer',
-        target_calories: 1720,
-        updated_at: new Date().toISOString()
-      });
-    } catch {}
 
     this.localCache.users[userId] = userDoc;
     saveLocalCache(this.localCache);
@@ -2384,17 +2605,36 @@ class ApiService {
 
   async generatePlan(payload: any): Promise<{ success: boolean; plan: WeekPlan }> {
     const userId = this.token || 'guest';
+    const cachedProf = this.localCache.users?.[userId]?.profile;
+    const formulaCal = cachedProf && hasCompleteProfileStats(cachedProf) ? calculateFormulaCalorieTarget(cachedProf) : 0;
     const targetCalories = Number(
       payload?.dailyTargetCalories ||
       payload?.targetCalories ||
-      this.localCache.users?.[userId]?.profile?.targetCalories ||
+      cachedProf?.targetCalories ||
+      formulaCal ||
       2000
+    );
+
+    const normDiet = normalizeDietProfileFields({
+      diet: cachedProf?.diet,
+      exclusions: cachedProf?.exclusions,
+      restrictions: cachedProf?.restrictions
+    });
+    const mergedRestrictions = Array.from(
+      new Set([
+        ...normDiet.restrictions,
+        ...(Array.isArray(payload?.preferences?.restrictions) ? payload.preferences.restrictions : [])
+      ])
     );
 
     const normalizedPayload = {
       ...payload,
       dailyTargetCalories: targetCalories,
-      targetCalories
+      targetCalories,
+      preferences: {
+        ...(payload?.preferences || {}),
+        restrictions: mergedRestrictions
+      }
     };
 
     try {
@@ -2420,17 +2660,14 @@ class ApiService {
       // Static deployment (e.g. GitHub Pages) or offline backend -> search TheMealDB directly client-side
     }
 
-    const profileRestrictions =
-      this.localCache.users?.[userId]?.profile?.restrictions || [];
-
     const plan = await generateWeekPlanFromMealDb(userId, {
       type: payload?.type || 'both',
       dailyTargetCalories: targetCalories,
       dailyTargetCarbs: payload?.dailyTargetCarbs,
       dailyTargetFat: payload?.dailyTargetFat,
       dailyTargetProtein: payload?.dailyTargetProtein,
-      profileRestrictions,
-      preferences: payload?.preferences
+      profileRestrictions: normDiet.restrictions,
+      preferences: normalizedPayload.preferences
     });
 
     await this.savePlan(plan);
@@ -2482,27 +2719,92 @@ class ApiService {
   async updateProfile(updates: Partial<UserProfile>): Promise<UserProfile> {
     const userId = this.token || 'guest';
     const current = await this.getProfile();
-    const updatedProfile: UserProfile = { ...current.profile, ...updates };
-    console.log('TARGET WRITTEN:', updatedProfile.targetCalories);
+    const merged: UserProfile = { ...current.profile, ...updates };
+
+    const preferRestrictionsSource =
+      updates.restrictions !== undefined && updates.diet === undefined && updates.exclusions === undefined;
+    const normDiet = normalizeDietProfileFields({
+      diet: updates.diet !== undefined ? updates.diet : merged.diet,
+      exclusions: updates.exclusions !== undefined ? updates.exclusions : merged.exclusions,
+      restrictions: updates.restrictions !== undefined ? updates.restrictions : merged.restrictions,
+      preferRestrictionsSource
+    });
+
+    merged.diet = normDiet.diet;
+    merged.exclusions = normDiet.exclusions;
+    merged.restrictions = normDiet.restrictions;
+
+    const statsUpdated =
+      updates.age !== undefined ||
+      updates.gender !== undefined ||
+      updates.heightCm !== undefined ||
+      updates.currentWeightKg !== undefined ||
+      updates.bodyFatPercent !== undefined ||
+      updates.dailyActivity !== undefined ||
+      updates.goalSpeed !== undefined ||
+      updates.goal !== undefined;
+
+    if (updates.targetCalories !== undefined && updates.targetCalories > 0) {
+      merged.targetCalories = Math.round(updates.targetCalories);
+    } else if (
+      hasCompleteProfileStats(merged) &&
+      (!merged.customCalorieTarget || statsUpdated || !merged.targetCalories)
+    ) {
+      const calc = calculateFormulaCalorieTarget(merged);
+      if (calc > 0) {
+        merged.targetCalories = calc;
+      }
+    }
+
+    const updatedProfile: UserProfile = merged;
 
     this.notifySaveStatus('saving');
     try {
-      await safeUpsert('profiles', {
-        id: userId,
-        username: updatedProfile.username || 'user',
-        name: updatedProfile.name || updatedProfile.username,
-        gender: updatedProfile.gender,
-        age: updatedProfile.age,
-        height_cm: updatedProfile.heightCm,
-        current_weight_kg: updatedProfile.currentWeightKg,
-        goal_weight_kg: updatedProfile.goalWeightKg,
-        target_calories: updatedProfile.targetCalories,
-        macro_target: updatedProfile.macroTarget,
-        restrictions: (updatedProfile as any).restrictions,
-        activity_level: updatedProfile.dailyActivity,
-        goal: updatedProfile.goalSpeed,
-        updated_at: new Date().toISOString()
-      });
+      if (isUuid(userId)) {
+        await safeUpsert('profiles', {
+          id: userId,
+          username: updatedProfile.username || 'user',
+          email: updatedProfile.email || null,
+          name: updatedProfile.name || updatedProfile.username || 'User',
+          gender: updatedProfile.gender || null,
+          age: updatedProfile.age && updatedProfile.age > 0 ? Math.round(updatedProfile.age) : null,
+          height_cm: updatedProfile.heightCm && updatedProfile.heightCm > 0 ? updatedProfile.heightCm : null,
+          current_weight_kg:
+            updatedProfile.currentWeightKg && updatedProfile.currentWeightKg > 0
+              ? updatedProfile.currentWeightKg
+              : null,
+          goal_weight_kg:
+            updatedProfile.goalWeightKg && updatedProfile.goalWeightKg > 0
+              ? updatedProfile.goalWeightKg
+              : null,
+          body_fat_percent:
+            updatedProfile.bodyFatPercent && updatedProfile.bodyFatPercent > 0
+              ? updatedProfile.bodyFatPercent
+              : null,
+          fitness_level: updatedProfile.fitnessLevel || null,
+          activity_level: updatedProfile.dailyActivity || null,
+          goal: updatedProfile.goalSpeed || updatedProfile.goal || null,
+          target_calories:
+            updatedProfile.targetCalories && updatedProfile.targetCalories > 0
+              ? Math.round(updatedProfile.targetCalories)
+              : null,
+          country: updatedProfile.country || null,
+          diet: updatedProfile.diet || 'none',
+          exclusions: Array.isArray(updatedProfile.exclusions) ? updatedProfile.exclusions : [],
+          is_dev: Boolean(updatedProfile.isDev),
+          last_login: new Date().toISOString()
+        });
+      }
+      if (this.token && !this.token.startsWith('guest_')) {
+        fetch('/api/profile', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.token}`
+          },
+          body: JSON.stringify(updatedProfile)
+        }).catch(() => {});
+      }
       this.notifySaveStatus('saved');
     } catch (err) {
       console.warn('Profile update notice:', err);
@@ -2545,7 +2847,7 @@ class ApiService {
     if (userId && userId !== 'guest') {
       try {
         await Promise.all([
-          supabase.from('profiles').delete().eq('id', userId),
+          ...(isUuid(userId) ? [supabase.from('profiles').delete().eq('id', userId)] : []),
           supabase.from('plans').delete().eq('user_id', userId),
           supabase.from('diary_entries').delete().eq('user_id', userId),
           supabase.from('water_entries').delete().eq('user_id', userId),
@@ -3256,13 +3558,12 @@ class ApiService {
     try {
       let foundUserDoc: any = null;
 
-      // 1. Direct Supabase profile lookup by username or id
+      // 1. Direct Supabase profile lookup by username or UUID id
       try {
-        const { data: pData } = await supabase
-          .from('profiles')
-          .select('*')
-          .or(`id.eq.${clean},username.eq.${clean}`)
-          .maybeSingle();
+        const query = isUuid(clean)
+          ? supabase.from('profiles').select('*').eq('id', clean).maybeSingle()
+          : supabase.from('profiles').select('*').ilike('username', clean).maybeSingle();
+        const { data: pData } = await query;
         if (pData) {
           foundUserDoc = { id: pData.id, userId: pData.id, username: pData.username, profile: pData };
         }
@@ -3478,7 +3779,7 @@ class ApiService {
 
     try {
       await Promise.all([
-        supabase.from('profiles').delete().eq('id', targetUserId),
+        ...(isUuid(targetUserId) ? [supabase.from('profiles').delete().eq('id', targetUserId)] : []),
         supabase.from('plans').delete().eq('user_id', targetUserId),
         supabase.from('diary_entries').delete().eq('user_id', targetUserId),
         supabase.from('water_entries').delete().eq('user_id', targetUserId),
@@ -3571,8 +3872,8 @@ class ApiService {
     return merged;
   }
 
-  async devLogSecurityEvent(event: any): Promise<void> {
-    await safeUpsert('security_events', event);
+  async devLogSecurityEvent(_event: any): Promise<void> {
+    // Handled by server /api/dev/security-events; no client-side security_events table query
   }
 }
 

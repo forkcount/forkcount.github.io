@@ -55,6 +55,7 @@ import {
   hasCompleteProfileStats,
   calculateBmr,
   calculateMaintenanceCalories,
+  calculateFormulaCalorieTarget,
   calculateDailyCalorieTarget,
   calculateMacroTargets,
   calculateProjectedGoalDetails,
@@ -246,6 +247,8 @@ export const MeTab: React.FC<MeTabProps> = ({
     goalWeightKg: profile?.goalWeightKg || 0,
     dailyActivity: profile?.dailyActivity || '',
     goalSpeed: profile?.goalSpeed || '',
+    diet: profile?.diet || 'none',
+    exclusions: Array.isArray(profile?.exclusions) ? profile.exclusions : [],
     unitSystem: profile?.unitSystem || 'metric'
   };
 
@@ -369,7 +372,16 @@ export const MeTab: React.FC<MeTabProps> = ({
   const isProfileComplete = hasCompleteProfileStats(formData);
   const currentBmrKcal = calculateBmr(formData);
   const currentMaintenanceKcal = calculateMaintenanceCalories(formData);
-  const currentTargetKcal = calculateDailyCalorieTarget(formData);
+  const formulaTargetKcal = calculateFormulaCalorieTarget(formData);
+  const isCustomCalorieOverride = Boolean(
+    formData.customCalorieTarget ||
+      (formData.targetCalories &&
+        formulaTargetKcal > 0 &&
+        Math.abs(formData.targetCalories - formulaTargetKcal) > 1)
+  );
+  const currentTargetKcal = isCustomCalorieOverride
+    ? calculateDailyCalorieTarget(formData)
+    : formulaTargetKcal || calculateDailyCalorieTarget(formData);
   const currentMacros = calculateMacroTargets(
     currentTargetKcal,
     formData.goal,
@@ -632,7 +644,20 @@ export const MeTab: React.FC<MeTabProps> = ({
       return;
     }
 
-    await updateUserProfile(formData);
+    const computedFormulaTarget = calculateFormulaCalorieTarget(formData);
+    const nextTargetCalories =
+      formData.customCalorieTarget && formData.targetCalories && formData.targetCalories > 0
+        ? Math.round(formData.targetCalories)
+        : computedFormulaTarget > 0
+          ? computedFormulaTarget
+          : formData.targetCalories;
+
+    const payload: UserProfile = {
+      ...formData,
+      targetCalories: nextTargetCalories
+    };
+    setFormData(payload);
+    await updateUserProfile(payload);
     setSaveStatus('Profile and macro targets updated successfully!');
     setTimeout(() => setSaveStatus(null), 3000);
   };
@@ -1183,7 +1208,7 @@ export const MeTab: React.FC<MeTabProps> = ({
                       {currentTargetKcal.toLocaleString()}
                     </span>
                     <span className="text-xs text-zinc-500 font-mono">kcal / day</span>
-                    {formData.targetCalories ? (
+                    {isCustomCalorieOverride ? (
                       <span className="ml-2 text-[10px] text-teal-400/80 bg-teal-500/10 px-1.5 py-0.5 rounded font-mono">
                         Custom override
                       </span>
@@ -1224,8 +1249,8 @@ export const MeTab: React.FC<MeTabProps> = ({
 
                       setIsSavingTarget(true);
                       try {
-                        await updateUserProfile({ targetCalories: val });
-                        setFormData((prev) => ({ ...prev, targetCalories: val }));
+                        await updateUserProfile({ targetCalories: val, customCalorieTarget: true });
+                        setFormData((prev) => ({ ...prev, targetCalories: val, customCalorieTarget: true }));
                         setIsEditingTarget(false);
                         setTargetSaveSuccess(true);
                         setTimeout(() => setTargetSaveSuccess(false), 3000);
@@ -1301,8 +1326,8 @@ export const MeTab: React.FC<MeTabProps> = ({
                         const safeTarget = bmrWarningData.bmrKcal;
                         setIsSavingTarget(true);
                         try {
-                          await updateUserProfile({ targetCalories: safeTarget });
-                          setFormData((prev) => ({ ...prev, targetCalories: safeTarget }));
+                          await updateUserProfile({ targetCalories: safeTarget, customCalorieTarget: true });
+                          setFormData((prev) => ({ ...prev, targetCalories: safeTarget, customCalorieTarget: true }));
                           setCustomTargetInput(String(safeTarget));
                           setBmrWarningData(null);
                           setIsEditingTarget(false);
@@ -1347,10 +1372,16 @@ export const MeTab: React.FC<MeTabProps> = ({
                           try {
                             await updateUserProfile({
                               targetCalories: overrideTarget,
+                              customCalorieTarget: true,
                               bmrFloorOverridden: true,
                               bmrFloorOverriddenAt: Date.now()
                             });
-                            setFormData((prev) => ({ ...prev, targetCalories: overrideTarget, bmrFloorOverridden: true }));
+                            setFormData((prev) => ({
+                              ...prev,
+                              targetCalories: overrideTarget,
+                              customCalorieTarget: true,
+                              bmrFloorOverridden: true
+                            }));
                             setBmrWarningData(null);
                             setIsEditingTarget(false);
                             setTargetSaveSuccess(true);
@@ -1916,6 +1947,8 @@ export const MeTab: React.FC<MeTabProps> = ({
               setFormData((p) => ({
                 ...p,
                 goalSpeed: nextSpeed,
+                customCalorieTarget: false,
+                targetCalories: undefined,
                 goalSpeedOverriddenAt: Date.now()
               }));
             }}
@@ -1934,6 +1967,73 @@ export const MeTab: React.FC<MeTabProps> = ({
           <p className="text-[11px] text-zinc-400 mt-1.5 leading-relaxed">
             Only if you&apos;ve been losing at this rate already and feel well. Not recommended to start here.
           </p>
+        </div>
+
+        {/* Dietary Preference & Exclusions (synced with public.profiles.diet & exclusions) */}
+        <div className="space-y-3 pt-2 border-t border-zinc-800/80">
+          <div>
+            <label htmlFor="profile-diet-select" className="block text-xs font-medium text-zinc-400 mb-1">
+              Dietary Preference
+            </label>
+            <select
+              id="profile-diet-select"
+              aria-label="Dietary Preference"
+              value={(formData.diet || 'none').toLowerCase()}
+              onChange={(e) => {
+                const nextDiet = e.target.value;
+                setFormData((p) => ({ ...p, diet: nextDiet }));
+                void updateUserProfile({ diet: nextDiet, exclusions: formData.exclusions || [] });
+              }}
+              className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-teal-500"
+            >
+              <option value="none">None (Everything)</option>
+              <option value="vegetarian">Vegetarian</option>
+              <option value="vegan">Vegan</option>
+              <option value="pescatarian">Pescatarian</option>
+              <option value="halal">Halal</option>
+              <option value="kosher">Kosher</option>
+            </select>
+          </div>
+
+          <div>
+            <span className="block text-xs font-medium text-zinc-400 mb-1.5">Exclusions</span>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                'No pork',
+                'No beef',
+                'No seafood',
+                'No dairy',
+                'No gluten',
+                'No nuts',
+                'No eggs',
+                'No soy',
+                'No shellfish'
+              ].map((item) => {
+                const currentEx = Array.isArray(formData.exclusions) ? formData.exclusions : [];
+                const active = currentEx.some((x) => x.toLowerCase() === item.toLowerCase());
+                return (
+                  <button
+                    key={item}
+                    type="button"
+                    onClick={() => {
+                      const nextEx = active
+                        ? currentEx.filter((x) => x.toLowerCase() !== item.toLowerCase())
+                        : [...currentEx, item];
+                      setFormData((p) => ({ ...p, exclusions: nextEx }));
+                      void updateUserProfile({ diet: formData.diet || 'none', exclusions: nextEx });
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                      active
+                        ? 'bg-teal-500/20 text-teal-300 border-teal-500/40'
+                        : 'bg-zinc-950 text-zinc-400 border-zinc-800 hover:border-zinc-700'
+                    }`}
+                  >
+                    {item}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
         {profileError && (
@@ -2286,7 +2386,7 @@ export const MeTab: React.FC<MeTabProps> = ({
                       const { error: authErr } = await supabase.auth.updateUser({ email: cleanEmail });
                       if (authErr) throw authErr;
 
-                      if (userId) {
+                      if (userId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) {
                         await supabase.from('profiles').update({ email: cleanEmail }).eq('id', userId);
                       }
                       await updateUserProfile({ email: cleanEmail });

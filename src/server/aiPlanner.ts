@@ -35,7 +35,12 @@ export async function generateWeekPlanWithGemini(
 
   if (Array.isArray(profile.restrictions)) {
     for (const r of profile.restrictions) {
-      if (r && typeof r === 'string') profileRestrictions.push(r);
+      if (r && typeof r === 'string' && r.toLowerCase() !== 'none') profileRestrictions.push(r);
+    }
+  }
+  if (Array.isArray(profile.exclusions)) {
+    for (const ex of profile.exclusions) {
+      if (ex && typeof ex === 'string' && ex.toLowerCase() !== 'none') profileRestrictions.push(ex);
     }
   }
   const dietField =
@@ -44,7 +49,7 @@ export async function generateWeekPlanWithGemini(
     profile.dietary_preference ||
     profile.eatingStyle ||
     '';
-  if (dietField && typeof dietField === 'string') {
+  if (dietField && typeof dietField === 'string' && dietField.toLowerCase() !== 'none') {
     profileRestrictions.push(dietField);
   }
   if (profile.vegetarian || profile.isVegetarian) {

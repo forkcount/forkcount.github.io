@@ -3009,6 +3009,47 @@ app.post('/api/usda/fdc-search', async (req, res) => {
   res.json(result);
 });
 
+app.post('/api/auth/sync-signup-profile', async (req, res) => {
+  const { id, username, email, name } = req.body || {};
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const supabaseUrl = process.env.VITE_SUPABASE_URL || 'https://pyiljwilbxgkrkynmejg.supabase.co';
+  if (!serviceKey || !serviceKey.trim() || !id || !username || !email) {
+    res.json({ synced: false });
+    return;
+  }
+  try {
+    const { createClient } = await import('@supabase/supabase-js');
+    const sbAdmin = createClient(supabaseUrl, serviceKey.trim(), {
+      auth: { autoRefreshToken: false, persistSession: false }
+    });
+    const { data: userLookup, error: lookupErr } = await sbAdmin.auth.admin.getUserById(String(id));
+    if (lookupErr || !userLookup?.user || userLookup.user.email?.toLowerCase() !== String(email).trim().toLowerCase()) {
+      res.status(403).json({ synced: false, error: 'User verification mismatch' });
+      return;
+    }
+    const { error: upsertErr } = await sbAdmin.from('profiles').upsert(
+      {
+        id: userLookup.user.id,
+        username: String(username).trim().toLowerCase(),
+        email: String(email).trim().toLowerCase(),
+        name: String(name || username).trim(),
+        diet: 'none',
+        exclusions: [],
+        is_dev: false,
+        last_login: new Date().toISOString()
+      },
+      { onConflict: 'id', ignoreDuplicates: true }
+    );
+    if (upsertErr) {
+      res.status(500).json({ synced: false, error: upsertErr.message, code: upsertErr.code });
+      return;
+    }
+    res.json({ synced: true });
+  } catch (err: any) {
+    res.status(500).json({ synced: false, error: err?.message || 'Sync error' });
+  }
+});
+
 // ------------------- ADMIN SETUP ROUTE -------------------
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'caloriq-admin-2026';
 
@@ -3071,28 +3112,11 @@ async function syncSupabaseDevAccountIfConfigured() {
     const { data: usersList } = await sbAdmin.auth.admin.listUsers();
     const allUsers = usersList?.users || [];
 
-    // Remove unconfirmed test duplicate if present
-    const staleTest = allUsers.find((u) => u.email?.toLowerCase() === 'forkcount.dev@mail2world.com');
-    if (staleTest) {
-      await sbAdmin.auth.admin.deleteUser(staleTest.id).catch(() => {});
-    }
-
     for (const acct of desiredAccounts) {
       const existing = allUsers.find((u) => u.email?.toLowerCase() === acct.email);
       let finalId = acct.desiredId;
 
-      if (existing && existing.id !== acct.desiredId) {
-        // Recreate with deterministic UUID matching supabase_setup.sql
-        await sbAdmin.auth.admin.deleteUser(existing.id).catch(() => {});
-        const { data: created } = await sbAdmin.auth.admin.createUser({
-          id: acct.desiredId,
-          email: acct.email,
-          password: 'flies123',
-          email_confirm: true,
-          user_metadata: { username: acct.username, name: acct.name, isDev: true }
-        });
-        finalId = created?.user?.id || acct.desiredId;
-      } else if (!existing) {
+      if (!existing) {
         const { data: created } = await sbAdmin.auth.admin.createUser({
           id: acct.desiredId,
           email: acct.email,
@@ -3102,33 +3126,30 @@ async function syncSupabaseDevAccountIfConfigured() {
         });
         finalId = created?.user?.id || acct.desiredId;
       } else {
-        await sbAdmin.auth.admin.updateUserById(existing.id, {
-          password: 'flies123',
-          email_confirm: true,
-          user_metadata: { username: acct.username, name: acct.name, isDev: true }
-        });
         finalId = existing.id;
       }
 
-      await sbAdmin.from('profiles').upsert({
-        id: finalId,
-        username: acct.username,
-        name: acct.name,
-        email: acct.email,
-        signup_method: 'email',
-        is_dev: true,
-        signup_complete: true,
-        gender: 'female',
-        age: 43,
-        height_cm: 165,
-        current_weight_kg: 79.6,
-        goal_weight_kg: 65,
-        fitness_level: 'intermediate',
-        activity_level: 'moderate',
-        goal: 'lose_normal',
-        target_calories: 1750,
-        updated_at: new Date().toISOString()
-      });
+      await sbAdmin.from('profiles').upsert(
+        {
+          id: finalId,
+          username: acct.username,
+          name: acct.name,
+          email: acct.email,
+          is_dev: true,
+          gender: 'female',
+          age: 43,
+          height_cm: 165,
+          current_weight_kg: 79.6,
+          goal_weight_kg: 65,
+          fitness_level: 'intermediate',
+          activity_level: 'moderate',
+          goal: 'lose_normal',
+          target_calories: 1750,
+          diet: 'none',
+          exclusions: []
+        },
+        { onConflict: 'id', ignoreDuplicates: true }
+      );
     }
   } catch (err) {
     console.warn('Supabase admin dev account seed notice:', err);

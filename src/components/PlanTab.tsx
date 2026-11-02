@@ -54,10 +54,36 @@ export const PlanTab: React.FC = () => {
   } | null>(null);
   const [recipeToast, setRecipeToast] = useState<string | null>(null);
 
+  const buildProfileRestrictions = (prof: typeof profile): string[] => {
+    const set = new Set<string>();
+    const dietMap: Record<string, string> = {
+      vegetarian: 'Vegetarian',
+      vegan: 'Vegan',
+      pescatarian: 'Pescatarian',
+      halal: 'Halal',
+      kosher: 'Kosher'
+    };
+    const rawDiet = String(prof?.diet || '').trim().toLowerCase();
+    if (rawDiet && rawDiet !== 'none') {
+      set.add(dietMap[rawDiet] || prof!.diet!);
+    }
+    if (Array.isArray(prof?.exclusions)) {
+      for (const ex of prof.exclusions) {
+        const clean = String(ex || '').trim();
+        if (clean && clean.toLowerCase() !== 'none') set.add(clean);
+      }
+    }
+    if (Array.isArray(prof?.restrictions)) {
+      for (const r of prof.restrictions) {
+        const clean = String(r || '').trim();
+        if (clean && clean.toLowerCase() !== 'none') set.add(clean);
+      }
+    }
+    return Array.from(set);
+  };
+
   // Wizard Questions state
-  const [restrictions, setRestrictions] = useState<string[]>(() =>
-    Array.isArray(profile.restrictions) ? profile.restrictions : []
-  );
+  const [restrictions, setRestrictions] = useState<string[]>(() => buildProfileRestrictions(profile));
   const [allergies, setAllergies] = useState<string[]>([]);
   const [dislikes, setDislikes] = useState('');
   const [cookTime, setCookTime] = useState('15–30 min');
@@ -75,10 +101,11 @@ export const PlanTab: React.FC = () => {
   }, [profile.weeklyBudget]);
 
   useEffect(() => {
-    if (Array.isArray(profile.restrictions) && profile.restrictions.length > 0 && restrictions.length === 0) {
-      setRestrictions(profile.restrictions);
+    const derived = buildProfileRestrictions(profile);
+    if (derived.length > 0) {
+      setRestrictions(derived);
     }
-  }, [profile.restrictions]);
+  }, [profile.diet, profile.exclusions, profile.restrictions]);
 
   useEffect(() => {
     async function loadPlan() {
@@ -104,8 +131,9 @@ export const PlanTab: React.FC = () => {
 
   const startWizard = (type: 'meals' | 'workouts' | 'both') => {
     setPlanType(type);
-    if (Array.isArray(profile.restrictions) && profile.restrictions.length > 0 && restrictions.length === 0) {
-      setRestrictions(profile.restrictions);
+    const derived = buildProfileRestrictions(profile);
+    if (derived.length > 0) {
+      setRestrictions(derived);
     }
     setIsWizardOpen(true);
     setWizardStep(0);
@@ -124,8 +152,11 @@ export const PlanTab: React.FC = () => {
     setErrorMsg(null);
 
     try {
-      if (restrictions.length > 0 || (Array.isArray(profile.restrictions) && profile.restrictions.length > 0)) {
-        updateUserProfile({ restrictions }).catch(() => {});
+      const effectiveRestrictions =
+        restrictions.length > 0 ? restrictions : buildProfileRestrictions(profile);
+
+      if (effectiveRestrictions.length > 0 || (Array.isArray(profile.restrictions) && profile.restrictions.length > 0)) {
+        updateUserProfile({ restrictions: effectiveRestrictions }).catch(() => {});
       }
 
       const res = await api.generatePlan({
@@ -135,7 +166,7 @@ export const PlanTab: React.FC = () => {
         dailyTargetFat: macroTarget.fatGrams || Math.round((effectiveCalorieTarget * 0.3) / 9),
         dailyTargetProtein: macroTarget.proteinGrams || Math.round((effectiveCalorieTarget * 0.3) / 4),
         preferences: {
-          restrictions,
+          restrictions: effectiveRestrictions,
           allergies,
           dislikes,
           cookTime,
@@ -214,7 +245,7 @@ export const PlanTab: React.FC = () => {
         dayIdx,
         mealIdx,
         cachedPlan.targetCalories || effectiveCalorieTarget,
-        profile.restrictions
+        buildProfileRestrictions(profile)
       );
       if (!replacement) {
         setErrorMsg('No alternative TheMealDB recipe matched your dietary filter for this meal slot.');

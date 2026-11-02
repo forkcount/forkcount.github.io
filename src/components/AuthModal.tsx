@@ -25,6 +25,7 @@ import {
   hasCompleteProfileStats,
   calculateBmr,
   calculateMaintenanceCalories,
+  calculateFormulaCalorieTarget,
   calculateDailyCalorieTarget,
   calculateMacroTargets
 } from '../utils/nutritionMath.js';
@@ -148,6 +149,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
     setFitnessLevel('');
     setDailyActivity('');
     setGoal('');
+    setDiet('none');
     setEmail('');
     setIsResending(false);
     setResendSuccess(false);
@@ -207,6 +209,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
   const [fitnessLevel, setFitnessLevel] = useState<'beginner' | 'intermediate' | 'advanced' | ''>('');
   const [dailyActivity, setDailyActivity] = useState<'sedentary' | 'light' | 'moderate' | 'active' | 'athlete' | ''>('');
   const [goal, setGoal] = useState<'lose' | 'maintain' | 'gain' | 'recomp' | ''>('');
+  const [diet, setDiet] = useState<'none' | 'vegetarian' | 'vegan' | 'pescatarian' | 'halal' | 'kosher'>('none');
   const [hasMetabolicCondition, setHasMetabolicCondition] = useState(false);
 
   const countryDropdownRef = useRef<HTMLDivElement>(null);
@@ -427,16 +430,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
       const { data: { session } } = await supabase.auth.getSession();
       const currentUserId = session?.user?.id || userId;
       const currentEmail = session?.user?.email || '';
-      const provider = (session?.user?.app_metadata?.provider as string) || 'google';
-      const signup_method = provider === 'facebook' ? 'facebook' : provider === 'google' ? 'google' : 'email';
 
       const { error } = await supabase.from('profiles').upsert({
         id: currentUserId,
         username: cleanUsername,
         name: session?.user?.user_metadata?.full_name || cleanUsername,
         email: currentEmail,
-        signup_method,
-        updated_at: new Date().toISOString()
+        diet: 'none',
+        exclusions: [],
+        last_login: new Date().toISOString()
       });
       if (error) throw error;
 
@@ -470,9 +472,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
       else if (goal === 'gain') goalSpeed = 'gain_normal';
       else if (goal === 'recomp') goalSpeed = 'recomp';
 
+      const dietRestrictions =
+        diet && diet !== 'none' ? [diet.charAt(0).toUpperCase() + diet.slice(1)] : [];
+
       const tempProfile: UserProfile = {
         name: name.trim(),
         username: username.trim() || profile.username || 'user',
+        email: email.trim().toLowerCase() || profile.email,
         country: country.trim(),
         age: ageNum,
         gender,
@@ -484,15 +490,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
         dailyActivity,
         goal,
         goalSpeed,
+        diet,
+        exclusions: [],
+        restrictions: dietRestrictions,
         unitSystem: 'metric',
         signupComplete: true,
+        customCalorieTarget: false,
         hasMetabolicCondition,
         lastCalculationWeightKg: currentWeightNum
       };
 
       const bmr = calculateBmr(tempProfile);
       const tdee = calculateMaintenanceCalories(tempProfile);
-      const targetCalories = calculateDailyCalorieTarget(tempProfile);
+      const targetCalories = calculateFormulaCalorieTarget(tempProfile);
       const macroTarget = calculateMacroTargets(targetCalories, goal, currentWeightNum, bodyFatNum);
 
       const fullProfile: Partial<UserProfile> = {
@@ -1280,6 +1290,37 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
                   ))}
                 </div>
               </div>
+
+              {/* Dietary Preference */}
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Dietary Preference
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { value: 'none', label: 'None' },
+                    { value: 'vegetarian', label: 'Vegetarian' },
+                    { value: 'vegan', label: 'Vegan' },
+                    { value: 'pescatarian', label: 'Pescatarian' },
+                    { value: 'halal', label: 'Halal' },
+                    { value: 'kosher', label: 'Kosher' }
+                  ].map((d) => (
+                    <button
+                      key={d.value}
+                      type="button"
+                      onClick={() => setDiet(d.value as any)}
+                      className={`rounded-xl border py-2 px-2 text-xs font-semibold transition-all ${
+                        diet === d.value
+                          ? 'border-teal-500 bg-teal-500/20 text-teal-300'
+                          : 'border-zinc-700 bg-zinc-800/60 text-zinc-300 hover:bg-zinc-800'
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {/* Optional Medical Conditions Checkbox */}
               <div className="pt-1">
                 <label className="flex items-start gap-3 p-3 rounded-xl border border-zinc-800 bg-zinc-800/40 hover:bg-zinc-800/70 cursor-pointer transition-all">

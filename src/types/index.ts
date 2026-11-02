@@ -269,7 +269,10 @@ export interface UserProfile {
   bmrFloorOverridden?: boolean;
   bmrFloorOverriddenAt?: number;
   hasMetabolicCondition?: boolean;
+  diet?: 'none' | 'vegetarian' | 'vegan' | 'pescatarian' | 'halal' | 'kosher' | string;
+  exclusions?: string[];
   restrictions?: string[];
+  customCalorieTarget?: boolean;
 }
 
 export interface MacroTarget {
