@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Sparkles, Mic, X } from 'lucide-react';
+import { Sparkles, Mic, X, Camera, Loader2 } from 'lucide-react';
 
 interface SmartAiFoodInputProps {
   value: string;
@@ -10,6 +10,8 @@ interface SmartAiFoodInputProps {
   isListening: boolean;
   speechSupported: boolean;
   onToggleSpeech: () => void;
+  onTakePhoto?: () => void;
+  isAnalyzingPhoto?: boolean;
   placeholder?: string;
 }
 
@@ -22,6 +24,8 @@ export const SmartAiFoodInput: React.FC<SmartAiFoodInputProps> = ({
   isListening,
   speechSupported,
   onToggleSpeech,
+  onTakePhoto,
+  isAnalyzingPhoto = false,
   placeholder = "Type or speak: 89g mango, 2 eggs and toast, 1 pack Doritos, 1 can Coke Zero, or paste a recipe..."
 }) => {
   const [localText, setLocalText] = useState(externalValue);
@@ -58,13 +62,35 @@ export const SmartAiFoodInput: React.FC<SmartAiFoodInputProps> = ({
 
   return (
     <div className="relative bg-zinc-950 border border-zinc-800 rounded-2xl p-3 focus-within:border-teal-500 transition-colors shadow-inner">
-      <div className="flex items-center justify-between mb-1.5">
+      <div className="flex items-center justify-between gap-2 mb-1.5">
         <label className="text-[11px] font-semibold text-teal-400 flex items-center gap-1">
           <Sparkles className="w-3.5 h-3.5" />
           <span>Smart AI Food Input</span>
         </label>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
+          {onTakePhoto && (
+            <button
+              type="button"
+              onClick={onTakePhoto}
+              disabled={isAnalyzingPhoto}
+              title="Take a photo or choose a meal image"
+              className="px-2 py-1 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 disabled:opacity-50 border border-teal-500/30 text-teal-300 flex items-center gap-1 text-[11px] font-semibold transition-colors"
+            >
+              {isAnalyzingPhoto ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Analyzing...</span>
+                </>
+              ) : (
+                <>
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>Take Photo</span>
+                </>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onToggleSpeech}

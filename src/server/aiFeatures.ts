@@ -148,6 +148,79 @@ export async function analyzePlatePhotoWithGemini(base64Image: string, mimeType:
   }
 }
 
+export async function analyzeFoodPhotoWithGemini(
+  base64Image: string,
+  mimeType: string = 'image/jpeg'
+): Promise<{ items: Array<{ name: string; grams: number; kcal: number; protein: number; carbs: number; fat: number }> }> {
+  const ai = getAiClient();
+  const rawData = base64Image.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').trim();
+
+  const callVisionModel = async (modelName: string) => {
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Vision analysis timed out')), 12000)
+    );
+    const genPromise = ai.models.generateContent({
+      model: modelName,
+      contents: {
+        parts: [
+          { inlineData: { data: rawData, mimeType } },
+          {
+            text: 'Identify every food item in this image. For each, estimate the portion size in grams and the kcal, protein, carbs, and fat. Return JSON only.'
+          }
+        ]
+      },
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            items: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  grams: { type: Type.NUMBER },
+                  kcal: { type: Type.NUMBER },
+                  protein: { type: Type.NUMBER },
+                  carbs: { type: Type.NUMBER },
+                  fat: { type: Type.NUMBER }
+                },
+                required: ['name', 'grams', 'kcal', 'protein', 'carbs', 'fat']
+              }
+            }
+          },
+          required: ['items']
+        }
+      }
+    });
+    return await Promise.race([genPromise, timeoutPromise]);
+  };
+
+  let response;
+  try {
+    response = await callVisionModel('gemini-3.8-flash');
+  } catch {
+    response = await callVisionModel('gemini-flash-latest');
+  }
+
+  const parsed = JSON.parse(response.text || '{"items":[]}');
+  const rawList = Array.isArray(parsed?.items) ? parsed.items : Array.isArray(parsed) ? parsed : [];
+  const items = rawList
+    .map((item: any) => ({
+      name: String(item?.name || '').trim(),
+      grams: Math.max(1, Math.round(Number(item?.grams) || 100)),
+      kcal: Math.max(0, Math.round(Number(item?.kcal ?? item?.calories) || 0)),
+      protein: Math.max(0, Math.round((Number(item?.protein) || 0) * 10) / 10),
+      carbs: Math.max(0, Math.round((Number(item?.carbs) || 0) * 10) / 10),
+      fat: Math.max(0, Math.round((Number(item?.fat) || 0) * 10) / 10)
+    }))
+    .filter((it: { name: string }) => it.name.length > 0);
+
+  return { items };
+}
+
 // 10. Fridge photo -> 3 meal suggestions hitting remaining macros
 export async function analyzeFridgePhotoWithGemini(
   base64Image: string,

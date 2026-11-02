@@ -172,7 +172,8 @@ import {
   recommendDailyWorkoutWithGemini,
   generateCoachSuggestionWithGemini,
   scanMenuWithGemini,
-  spellcheckVictoryWithGemini
+  spellcheckVictoryWithGemini,
+  analyzeFoodPhotoWithGemini
 } from './src/server/aiFeatures.js';
 
 dotenv.config({ path: ['.env.local', '.env'], quiet: true });
@@ -2455,6 +2456,53 @@ app.post('/api/ai/scan-menu', async (req, res) => {
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/analyze-food-photo', async (req, res) => {
+  try {
+    const rawImage =
+      typeof req.body?.image === 'string'
+        ? req.body.image
+        : typeof req.body?.base64Image === 'string'
+          ? req.body.base64Image
+          : '';
+    const mimeType =
+      typeof req.body?.mimeType === 'string' && req.body.mimeType.startsWith('image/')
+        ? req.body.mimeType
+        : 'image/jpeg';
+    if (!rawImage.trim()) {
+      res.status(400).json({ error: 'Image is required', items: [] });
+      return;
+    }
+    const result = await analyzeFoodPhotoWithGemini(rawImage, mimeType);
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to analyze food photo', items: [] });
+  }
+});
+
+app.get('/api/barcode/:barcode', async (req, res) => {
+  try {
+    const clean = String(req.params.barcode || '').trim().replace(/[^0-9]/g, '');
+    if (!clean || clean.length < 6) {
+      res.status(404).json({ status: 0, error: 'Invalid barcode' });
+      return;
+    }
+    const offRes = await fetch(`https://world.openfoodfacts.org/api/v0/product/${encodeURIComponent(clean)}.json`, {
+      headers: {
+        'User-Agent': 'ForkCount/1.0 (forkcount.github.io)',
+        Accept: 'application/json'
+      }
+    });
+    if (!offRes.ok) {
+      res.status(offRes.status).json({ status: 0 });
+      return;
+    }
+    const data = await offRes.json();
+    res.json(data);
+  } catch (err: any) {
+    res.status(502).json({ status: 0, error: err?.message || 'Open Food Facts lookup failed' });
   }
 });
 

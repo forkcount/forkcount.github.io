@@ -39,7 +39,8 @@ import {
   Pencil,
   AlertCircle,
   Info,
-  Mail
+  Mail,
+  ExternalLink
 } from 'lucide-react';
 import { supabase } from '../services/supabase.js';
 import { useApp } from '../context/AppContext.js';
@@ -2594,6 +2595,39 @@ export const MeTab: React.FC<MeTabProps> = ({
               ))}
             </div>
           </div>
+
+          {/* Request a feature link */}
+          <div className="pt-2 border-t border-zinc-800">
+            <a
+              href="https://dev.to/forkcount"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full p-2.5 bg-zinc-950 hover:bg-zinc-850 border border-teal-500/35 rounded-xl text-xs font-semibold text-teal-300 flex items-center justify-center gap-2 transition-colors"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-teal-400" />
+              <span>Request a feature</span>
+              <ExternalLink className="w-3.5 h-3.5 text-zinc-400" />
+            </a>
+          </div>
+        </div>
+      )}
+
+      {isGuest && (
+        <div className="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-5 shadow-xl space-y-3">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-teal-400" />
+            <h4 className="text-sm font-semibold text-zinc-200">Account Settings</h4>
+          </div>
+          <a
+            href="https://dev.to/forkcount"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="w-full p-2.5 bg-zinc-950 hover:bg-zinc-850 border border-teal-500/35 rounded-xl text-xs font-semibold text-teal-300 flex items-center justify-center gap-2 transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-teal-400" />
+            <span>Request a feature</span>
+            <ExternalLink className="w-3.5 h-3.5 text-zinc-400" />
+          </a>
         </div>
       )}
 

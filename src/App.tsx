@@ -22,7 +22,8 @@ import {
   GuestExpiredOverlay,
   FirstRunTooltips,
   KeyboardShortcutsModal,
-  MilestoneConfettiModal
+  MilestoneConfettiModal,
+  GamificationCelebrations
 } from './components/GuestModals.js';
 import { FitnessTab } from './components/FitnessTab.js';
 import { CommunityTab } from './components/CommunityTab.js';
@@ -33,6 +34,7 @@ import { AddFoodModal } from './components/AddFoodModal.js';
 import { DescriptionPage } from './components/DescriptionPage.js';
 import { PrivacyPolicyPage } from './components/PrivacyPolicyPage.js';
 import { TermsOfServicePage } from './components/TermsOfServicePage.js';
+import { ShareWeekPage } from './components/ShareWeekPage.js';
 import { api } from './services/api.js';
 import { trackPageview } from './utils/analytics.js';
 import { getSafeRedirectUrl } from './utils/validation.js';
@@ -374,6 +376,7 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
       <GuestLockSheet />
       <GuestExpiredOverlay />
       <MilestoneConfettiModal />
+      <GamificationCelebrations />
       <KeyboardShortcutsModal
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
@@ -421,6 +424,7 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
 type ViewType =
   | 'landing'
   | 'app'
+  | 'share'
   | 'privacy'
   | 'terms'
   | 'faq'
@@ -475,6 +479,8 @@ function resolveViewFromLocation(): ViewType {
         ? 'contact'
         : safeTarget === '/press'
         ? 'press'
+        : safeTarget === '/share' || safeTarget.startsWith('/share/')
+        ? 'share'
         : 'app';
     }
   }
@@ -490,6 +496,7 @@ function resolveViewFromLocation(): ViewType {
     return 'landing';
   }
   if (path === '/app' || path === '/dashboard') return 'app';
+  if (path === '/share' || path.startsWith('/share/')) return 'share';
   if (path === '/privacy') return 'privacy';
   if (path === '/cookies') {
     window.history.replaceState({}, '', '/privacy');
@@ -804,6 +811,16 @@ export default function App() {
             onBackToLanding={handleOpenDescription}
             onOpenPrivacy={handleOpenPrivacy}
             onOpenTerms={handleOpenTerms}
+          />
+          <DesktopScrollbar />
+        </Suspense>
+      )}
+
+      {activeView === 'share' && (
+        <Suspense fallback={<RouteSkeleton />}>
+          <ShareWeekPage
+            onOpenApp={() => handleOpenApp('guest')}
+            onBackToLanding={handleOpenDescription}
           />
           <DesktopScrollbar />
         </Suspense>

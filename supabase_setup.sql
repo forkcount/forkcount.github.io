@@ -58,6 +58,9 @@ ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS exclusions text[] DEFAULT '
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS is_dev boolean DEFAULT false;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS created_at timestamptz DEFAULT now();
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_login timestamptz;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS current_streak integer DEFAULT 0;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS longest_streak integer DEFAULT 0;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_logged_date date;
 
 -- Grant required table-level privileges (fixes 42501 permission denied for table profiles)
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.profiles TO authenticated, service_role;

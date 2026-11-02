@@ -28,7 +28,11 @@ import { decipherFoodText, decipherExerciseText } from '../utils/localAiEngine.j
 import { formatLocalDate, addDaysLocal } from '../utils/dateUtils.js';
 import { getClientDeviceFingerprint } from '../utils/validation.js';
 import { generateWeekPlanFromMealDb, isLegacyNonMealDbPlan } from '../utils/mealDbPlanner.js';
-import { hasCompleteProfileStats, calculateFormulaCalorieTarget } from '../utils/nutritionMath.js';
+import {
+  hasCompleteProfileStats,
+  calculateFormulaCalorieTarget,
+  calculateLoggingStreak
+} from '../utils/nutritionMath.js';
 
 const TOKEN_KEY = 'forkcount_session_token';
 const GUEST_KEY = 'forkcount_guest_id';
@@ -139,8 +143,7 @@ function cleanUndefinedForSupabase(obj: any): any {
   return obj;
 }
 
-const PROFILES_COLUMNS =
-  'id, username, email, name, gender, age, height_cm, current_weight_kg, goal_weight_kg, body_fat_percent, fitness_level, activity_level, goal, target_calories, country, diet, exclusions, is_dev, created_at, last_login';
+const PROFILES_COLUMNS = '*';
 
 async function safeUpsert(table: string, data: any) {
   try {
@@ -153,6 +156,23 @@ async function safeUpsert(table: string, data: any) {
     }
     const { error } = await supabase.from(table).upsert(cleaned);
     if (error) {
+      if (
+        table === 'profiles' &&
+        (error.code === 'PGRST204' ||
+          /current_streak|longest_streak|last_logged_date|column/i.test(error.message || ''))
+      ) {
+        const {
+          current_streak: _cs,
+          longest_streak: _ls,
+          last_logged_date: _lld,
+          ...fallbackRow
+        } = cleaned;
+        const retry = await supabase.from('profiles').upsert(fallbackRow);
+        if (retry.error) {
+          console.warn(`Supabase fallback upsert warning on ${table}:`, retry.error.message);
+        }
+        return cleaned;
+      }
       console.warn(`Supabase upsert warning on ${table}:`, error.message);
     }
     return cleaned;
@@ -931,22 +951,37 @@ class ApiService {
       parsedStoredTarget ??
       (hasCompleteProfileStats(draftProfile) ? calculateFormulaCalorieTarget(draftProfile) : undefined);
 
+    const dbCurrentStreak = Number(
+      baseProf?.current_streak ?? baseProf?.currentStreak ?? cachedUser?.profile?.currentStreak ?? cachedUser?.stats?.currentStreak ?? 0
+    );
+    const dbLongestStreak = Number(
+      baseProf?.longest_streak ?? baseProf?.longestStreak ?? cachedUser?.profile?.longestStreak ?? cachedUser?.stats?.longestStreak ?? 0
+    );
+    const dbLastLoggedDate =
+      baseProf?.last_logged_date ?? baseProf?.lastLoggedDate ?? cachedUser?.profile?.lastLoggedDate ?? undefined;
+
     const finalProfile: UserProfile = {
       ...draftProfile,
-      targetCalories: computedTarget
+      targetCalories: computedTarget,
+      currentStreak: Number.isFinite(dbCurrentStreak) ? dbCurrentStreak : 0,
+      longestStreak: Number.isFinite(dbLongestStreak) ? dbLongestStreak : 0,
+      lastLoggedDate: dbLastLoggedDate ? String(dbLastLoggedDate) : undefined
     };
 
-    const finalStats: UserStats = cachedUser?.stats || {
-      currentStreak: 0,
-      longestStreak: 0,
-      mealsLoggedTotal: (RESTORED_DB.diaryEntries || []).filter((e: any) => e.userId === activeId).length,
-      uniqueFoodsCount: 1,
-      weightLossKg: 0,
-      consistencyScore: 100,
-      averageDailyCalories: 534,
-      xp: 185,
-      level: 2,
-      badges: ['First weigh-in', 'First log', '50 XP', 'First workout']
+    const finalStats: UserStats = {
+      ...(cachedUser?.stats || {
+        mealsLoggedTotal: (RESTORED_DB.diaryEntries || []).filter((e: any) => e.userId === activeId).length,
+        uniqueFoodsCount: 1,
+        weightLossKg: 0,
+        consistencyScore: 100,
+        averageDailyCalories: 534,
+        xp: 185,
+        level: 2,
+        badges: ['First weigh-in', 'First log', '50 XP', 'First workout']
+      }),
+      currentStreak: finalProfile.currentStreak ?? 0,
+      foodStreak: finalProfile.currentStreak ?? 0,
+      longestStreak: finalProfile.longestStreak ?? 0
     };
 
     if (!this.localCache.users) this.localCache.users = {};
@@ -1848,6 +1883,7 @@ class ApiService {
 
     this.localCache.diary[date] = updated;
     saveLocalCache(this.localCache);
+    await this.recalculateAndPersistStreak();
     return newItem;
   }
 
@@ -1904,6 +1940,7 @@ class ApiService {
 
     this.localCache.diary[targetDate] = updated;
     saveLocalCache(this.localCache);
+    await this.recalculateAndPersistStreak();
     return updatedItem;
   }
 
@@ -1948,7 +1985,146 @@ class ApiService {
 
     this.localCache.diary[targetDate] = updated;
     saveLocalCache(this.localCache);
+    await this.recalculateAndPersistStreak();
     return { success: true };
+  }
+
+  async recalculateAndPersistStreak(): Promise<{
+    currentStreak: number;
+    longestStreak: number;
+    lastLoggedDate: string | null;
+  }> {
+    const userId = this.token || 'guest';
+    const todayStr = formatLocalDate();
+    const loggedDates = new Set<string>();
+
+    // Collect logged dates from localCache
+    for (const [dt, items] of Object.entries(this.localCache.diary || {})) {
+      if (Array.isArray(items) && items.length > 0) {
+        const belongsToCurrent = items.some((it) => !it.userId || it.userId === userId);
+        if (belongsToCurrent) {
+          loggedDates.add(dt);
+        }
+      }
+    }
+
+    // Merge with Supabase diary_entries for signed-in user
+    if (userId && !userId.startsWith('guest')) {
+      try {
+        const { data, error } = await supabase
+          .from('diary_entries')
+          .select('date, items')
+          .eq('user_id', userId);
+        if (!error && Array.isArray(data)) {
+          // If Supabase returned rows, treat Supabase + today's cache write as authoritative
+          loggedDates.clear();
+          for (const row of data) {
+            if (row?.date && Array.isArray(row.items) && row.items.length > 0) {
+              loggedDates.add(String(row.date));
+            }
+          }
+          // Ensure localCache entries for this userId that were just written are also reflected
+          for (const [dt, items] of Object.entries(this.localCache.diary || {})) {
+            if (Array.isArray(items) && items.some((it) => it.userId === userId)) {
+              if (items.length > 0) loggedDates.add(dt);
+            }
+          }
+        }
+      } catch {}
+    }
+
+    const prevLongest = Number(
+      this.localCache.users?.[userId]?.profile?.longestStreak ??
+      this.localCache.users?.[userId]?.stats?.longestStreak ??
+      0
+    );
+
+    const streakResult = calculateLoggingStreak(loggedDates, todayStr, prevLongest);
+
+    if (!this.localCache.users[userId]) {
+      this.localCache.users[userId] = {};
+    }
+    const existingProf = this.localCache.users[userId].profile || getEmptyClientProfile();
+    this.localCache.users[userId].profile = {
+      ...existingProf,
+      currentStreak: streakResult.currentStreak,
+      longestStreak: streakResult.longestStreak,
+      lastLoggedDate: streakResult.lastLoggedDate || undefined
+    };
+    const existingStats = this.localCache.users[userId].stats || {};
+    this.localCache.users[userId].stats = {
+      ...existingStats,
+      currentStreak: streakResult.currentStreak,
+      foodStreak: streakResult.currentStreak,
+      longestStreak: streakResult.longestStreak
+    };
+    saveLocalCache(this.localCache);
+
+    if (isUuid(userId)) {
+      try {
+        const { error } = await supabase
+          .from('profiles')
+          .update({
+            current_streak: streakResult.currentStreak,
+            longest_streak: streakResult.longestStreak,
+            last_logged_date: streakResult.lastLoggedDate
+          })
+          .eq('id', userId);
+        if (error && !/current_streak|longest_streak|last_logged_date|column/i.test(error.message || '')) {
+          console.warn('Streak profile update warning:', error.message);
+        }
+      } catch {}
+    }
+
+    return streakResult;
+  }
+
+  async analyzeFoodPhoto(
+    base64Image: string,
+    mimeType: string = 'image/jpeg'
+  ): Promise<{ items: Array<{ name: string; grams: number; kcal: number; protein: number; carbs: number; fat: number }> }> {
+    // 1. Primary: Supabase Edge Function `analyze-food-photo` (uses Supabase secret API key)
+    try {
+      const { data, error } = await supabase.functions.invoke('analyze-food-photo', {
+        body: { image: base64Image, mimeType }
+      });
+      if (!error && data && Array.isArray(data.items)) {
+        return {
+          items: data.items.map((it: any) => ({
+            name: String(it?.name || 'Food').trim(),
+            grams: Math.max(1, Math.round(Number(it?.grams) || 100)),
+            kcal: Math.max(0, Math.round(Number(it?.kcal ?? it?.calories) || 0)),
+            protein: Math.max(0, Math.round((Number(it?.protein) || 0) * 10) / 10),
+            carbs: Math.max(0, Math.round((Number(it?.carbs) || 0) * 10) / 10),
+            fat: Math.max(0, Math.round((Number(it?.fat) || 0) * 10) / 10)
+          }))
+        };
+      }
+    } catch {
+      // Fall through to server-side proxy fallback
+    }
+
+    // 2. Fallback: Server-side proxy `/api/analyze-food-photo` (uses server GEMINI_API_KEY, never exposed in client)
+    const fallbackRes = await fetch('/api/analyze-food-photo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: base64Image, mimeType })
+    });
+    if (!fallbackRes.ok) {
+      throw new Error('Could not analyze photo right now. Please try again or type the food name.');
+    }
+    const payload = await fallbackRes.json();
+    const list = Array.isArray(payload?.items) ? payload.items : [];
+    return {
+      items: list.map((it: any) => ({
+        name: String(it?.name || 'Food').trim(),
+        grams: Math.max(1, Math.round(Number(it?.grams) || 100)),
+        kcal: Math.max(0, Math.round(Number(it?.kcal ?? it?.calories) || 0)),
+        protein: Math.max(0, Math.round((Number(it?.protein) || 0) * 10) / 10),
+        carbs: Math.max(0, Math.round((Number(it?.carbs) || 0) * 10) / 10),
+        fat: Math.max(0, Math.round((Number(it?.fat) || 0) * 10) / 10)
+      }))
+    };
   }
 
   async copyDayFoods(fromDate: string, toDate: string, mealType?: MealType): Promise<{ count: number; items: FoodItem[] }> {

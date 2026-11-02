@@ -1135,6 +1135,14 @@
   ],
   "recentErrors": [
     {
+      "id": "err_f8354dd7-254a-4d7c-8742-b68d7ccc5883",
+      "timestamp": "2026-11-02T12:33:09.009Z",
+      "createdAt": 1793622789009,
+      "endpoint": "/api/analyze-food-photo",
+      "errorMessage": "Image is required",
+      "userEmail": ""
+    },
+    {
       "id": "err_00963760-2863-4bec-a4cc-1485346b52e4",
       "timestamp": "2026-10-28T07:16:54.529Z",
       "createdAt": 1793171814529,

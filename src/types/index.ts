@@ -273,6 +273,9 @@ export interface UserProfile {
   exclusions?: string[];
   restrictions?: string[];
   customCalorieTarget?: boolean;
+  currentStreak?: number;
+  longestStreak?: number;
+  lastLoggedDate?: string;
 }
 
 export interface MacroTarget {

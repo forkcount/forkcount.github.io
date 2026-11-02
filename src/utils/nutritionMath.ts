@@ -383,3 +383,161 @@ export function formatWeight(kg: number, unitSystem: 'metric' | 'imperial'): str
   }
   return `${Math.round(kg * 10) / 10} kg`;
 }
+
+function stepDateIso(dateStr: string, deltaDays: number): string {
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return dateStr;
+  const d = new Date(parts[0], parts[1] - 1, parts[2] + deltaDays, 12, 0, 0, 0);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * Calculates consecutive logging streak from dates with at least 1 meal logged.
+ * - If today has entries and yesterday had entries, increments across all consecutive days.
+ * - If yesterday had no entries and today has entries, resets to 1.
+ * - Tracks longestStreak across history and previous longestStreak.
+ */
+export function calculateLoggingStreak(
+  loggedDatesInput: Iterable<string>,
+  todayStr: string,
+  previousLongest: number = 0
+): {
+  currentStreak: number;
+  longestStreak: number;
+  lastLoggedDate: string | null;
+} {
+  const validDates = new Set<string>();
+  for (const dt of loggedDatesInput) {
+    if (typeof dt === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dt) && dt <= todayStr) {
+      validDates.add(dt);
+    }
+  }
+
+  if (validDates.size === 0) {
+    return {
+      currentStreak: 0,
+      longestStreak: Math.max(0, previousLongest),
+      lastLoggedDate: null
+    };
+  }
+
+  const sortedAsc = Array.from(validDates).sort();
+  const lastLoggedDate = sortedAsc[sortedAsc.length - 1];
+
+  // Historical max run
+  let maxHistoricalRun = 1;
+  let running = 1;
+  for (let i = 1; i < sortedAsc.length; i++) {
+    const expectedNext = stepDateIso(sortedAsc[i - 1], 1);
+    if (sortedAsc[i] === expectedNext) {
+      running += 1;
+      if (running > maxHistoricalRun) {
+        maxHistoricalRun = running;
+      }
+    } else {
+      running = 1;
+    }
+  }
+
+  // Current active streak anchored on today (or yesterday if today hasn't been logged yet)
+  const yesterdayStr = stepDateIso(todayStr, -1);
+  let anchor: string | null = null;
+  if (validDates.has(todayStr)) {
+    anchor = todayStr;
+  } else if (validDates.has(yesterdayStr)) {
+    anchor = yesterdayStr;
+  }
+
+  let currentStreak = 0;
+  if (anchor) {
+    let cursor = anchor;
+    while (validDates.has(cursor)) {
+      currentStreak += 1;
+      cursor = stepDateIso(cursor, -1);
+    }
+  }
+
+  const longestStreak = Math.max(previousLongest, maxHistoricalRun, currentStreak);
+  return {
+    currentStreak,
+    longestStreak,
+    lastLoggedDate
+  };
+}
+
+export interface WeeklyConsistencyResult {
+  score: number;
+  tier: 'red' | 'amber' | 'green';
+  caloriesScore: number;
+  proteinScore: number;
+  carbsScore: number;
+  fatScore: number;
+}
+
+/**
+ * Weekly macro consistency score across the last 7 days:
+ * For each of calories, protein, carbs, fat: (days within ±20% of target) / 7 * 100.
+ * Averages the four scores.
+ * Colour: red (<50%), amber (50–75%), green (>75%).
+ */
+export function calculateWeeklyMacroConsistency(
+  past7Days: Array<{ calories: number; protein: number; carbs: number; fat: number }>,
+  targets: { calories: number; proteinGrams: number; carbsGrams: number; fatGrams: number }
+): WeeklyConsistencyResult {
+  const windowDays = past7Days.slice(-7);
+  const denom = 7;
+
+  const isWithin20Pct = (actual: number, target: number): boolean => {
+    if (!target || target <= 0) return false;
+    return actual >= target * 0.8 && actual <= target * 1.2;
+  };
+
+  const calDays = windowDays.filter((d) => isWithin20Pct(d.calories || 0, targets.calories)).length;
+  const proDays = windowDays.filter((d) => isWithin20Pct(d.protein || 0, targets.proteinGrams)).length;
+  const carbDays = windowDays.filter((d) => isWithin20Pct(d.carbs || 0, targets.carbsGrams)).length;
+  const fatDays = windowDays.filter((d) => isWithin20Pct(d.fat || 0, targets.fatGrams)).length;
+
+  const caloriesScore = (calDays / denom) * 100;
+  const proteinScore = (proDays / denom) * 100;
+  const carbsScore = (carbDays / denom) * 100;
+  const fatScore = (fatDays / denom) * 100;
+
+  const score = Math.round((caloriesScore + proteinScore + carbsScore + fatScore) / 4);
+  const tier: 'red' | 'amber' | 'green' =
+    score < 50 ? 'red' : score <= 75 ? 'amber' : 'green';
+
+  return {
+    score,
+    tier,
+    caloriesScore: Math.round(caloriesScore),
+    proteinScore: Math.round(proteinScore),
+    carbsScore: Math.round(carbsScore),
+    fatScore: Math.round(fatScore)
+  };
+}
+
+/**
+ * Diary macro progress bar state:
+ * - widthPct clamped 0..100 for bar fill
+ * - status: 'amber' (<50%), 'green' (50–120%), 'red' (>120%)
+ */
+export function getMacroProgressBarState(
+  eatenGrams: number,
+  targetGrams: number
+): {
+  rawPct: number;
+  widthPct: number;
+  status: 'amber' | 'green' | 'red';
+} {
+  if (!targetGrams || targetGrams <= 0) {
+    return { rawPct: 0, widthPct: 0, status: 'amber' };
+  }
+  const rawPct = Math.round((Math.max(0, eatenGrams) / targetGrams) * 100);
+  const widthPct = Math.min(100, Math.max(0, rawPct));
+  const status: 'amber' | 'green' | 'red' =
+    rawPct < 50 ? 'amber' : rawPct <= 120 ? 'green' : 'red';
+  return { rawPct, widthPct, status };
+}

@@ -29,7 +29,7 @@ import {
 import { useApp } from '../context/AppContext.js';
 import { api } from '../services/api.js';
 import { decipherExerciseText } from '../utils/localAiEngine.js';
-import { formatWeight } from '../utils/nutritionMath.js';
+import { formatWeight, getMacroProgressBarState } from '../utils/nutritionMath.js';
 import {
   useDebounce,
   validateExerciseMinutes,
@@ -73,6 +73,7 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
     addExerciseItem,
     deleteExerciseItem,
     profile,
+    stats,
     macroTarget,
     todayHabit,
     allHabits,
@@ -94,6 +95,20 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
     openGuestLock,
     weights
   } = useApp();
+
+  const activeStreak = useMemo(() => {
+    const raw =
+      profile?.currentStreak ??
+      stats?.currentStreak ??
+      stats?.foodStreak ??
+      0;
+    return Math.max(0, Math.round(Number(raw) || 0));
+  }, [profile?.currentStreak, stats?.currentStreak, stats?.foodStreak]);
+
+  const longestStreakVal = useMemo(() => {
+    const raw = profile?.longestStreak ?? stats?.longestStreak ?? activeStreak;
+    return Math.max(activeStreak, Math.round(Number(raw) || 0));
+  }, [profile?.longestStreak, stats?.longestStreak, activeStreak]);
 
   const mealsSectionRef = useRef<HTMLDivElement | null>(null);
   const { minDate, maxDate: todayStr } = getDateBounds();
@@ -551,10 +566,13 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
       }, 0) * 10
     ) / 10;
 
-  // Macro progress percentages
-  const carbsPercent = hasStats ? Math.min(100, Math.round((carbsEaten / (macroTarget.carbsGrams || 1)) * 100)) : 0;
-  const fatPercent = hasStats ? Math.min(100, Math.round((fatEaten / (macroTarget.fatGrams || 1)) * 100)) : 0;
-  const proteinPercent = hasStats ? Math.min(100, Math.round((proteinEaten / (macroTarget.proteinGrams || 1)) * 100)) : 0;
+  // Macro progress bar states (<50% amber, 50-120% green, >120% red)
+  const proteinBar = getMacroProgressBarState(proteinEaten, hasStats ? macroTarget.proteinGrams : 0);
+  const carbsBar = getMacroProgressBarState(carbsEaten, hasStats ? macroTarget.carbsGrams : 0);
+  const fatBar = getMacroProgressBarState(fatEaten, hasStats ? macroTarget.fatGrams : 0);
+  const carbsPercent = carbsBar.widthPct;
+  const fatPercent = fatBar.widthPct;
+  const proteinPercent = proteinBar.widthPct;
 
   // Ring calculation
   const ringProgress = hasStats ? Math.min(100, Math.max(0, Math.round((totalEaten / (dailyTarget || 1)) * 100))) : 0;
@@ -978,6 +996,23 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
             ? `Daily calorie summary: ${totalEaten} kilocalories eaten, ${totalBurned} kilocalories burned from exercise, daily target ${dailyTarget} kilocalories, ${Math.abs(remaining)} kilocalories ${isOverBudget ? 'over budget' : 'remaining'}.`
             : 'Daily calorie summary: Set up your profile to calculate your daily calorie target.'}
         </p>
+
+        {/* Logging Streak Header */}
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <div
+            data-testid="diary-streak-badge"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-950 border border-amber-500/30 text-xs font-bold text-amber-300 font-mono"
+          >
+            <span aria-hidden="true">🔥</span>
+            <span>{`${activeStreak} day streak`}</span>
+          </div>
+          {longestStreakVal > 0 && (
+            <span className="text-[11px] font-mono text-zinc-500">
+              Best: {longestStreakVal}d
+            </span>
+          )}
+        </div>
+
         <div className="flex flex-col items-center justify-center">
           <div className="relative w-44 h-44 flex items-center justify-center">
             <svg className="w-full h-full -rotate-90" viewBox="0 0 100 100" aria-hidden="true">
@@ -1104,14 +1139,14 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
         </div>
       </div>
 
-      {/* THREE MACRO METERS: Carbs (blue), Fat (amber), Protein (red) */}
+      {/* MACRO PROGRESS BARS: Protein, Carbs, Fat (<50% amber, 50–120% green, >120% red) */}
       <div
         className="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-4 shadow-xl space-y-3"
         aria-describedby="sr-macro-bars-summary"
       >
         <p id="sr-macro-bars-summary" className="sr-only">
           {hasStats
-            ? `Macronutrients today: Carbohydrates ${carbsEaten} of ${macroTarget.carbsGrams} grams (${carbsPercent}%), Fat ${fatEaten} of ${macroTarget.fatGrams} grams (${fatPercent}%), Protein ${proteinEaten} of ${macroTarget.proteinGrams} grams (${proteinPercent}%), Sodium ${sodiumEaten} of 2300 milligrams, Sugar ${sugarEaten} of 25 grams.`
+            ? `Macronutrients today: Protein ${proteinEaten} of ${macroTarget.proteinGrams} grams (${proteinBar.rawPct}%), Carbohydrates ${carbsEaten} of ${macroTarget.carbsGrams} grams (${carbsBar.rawPct}%), Fat ${fatEaten} of ${macroTarget.fatGrams} grams (${fatBar.rawPct}%), Sodium ${sodiumEaten} of 2300 milligrams, Sugar ${sugarEaten} of 25 grams.`
             : `Macronutrients today: Set up your profile to see macro gram targets. Sodium ${sodiumEaten} of 2300 milligrams, Sugar ${sugarEaten} of 25 grams.`}
         </p>
         <div className="flex items-center justify-between">
@@ -1120,81 +1155,93 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
             <span className="text-[11px] font-mono text-zinc-500">Set up your profile</span>
           )}
         </div>
-        <div className="grid grid-cols-3 gap-3">
-          <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-2.5">
-            <div className="flex items-center justify-between text-[11px] mb-1">
-              <span className="font-semibold text-blue-400">Carbs</span>
-              <span className="text-zinc-500 font-mono text-[10px]">{hasStats ? `${carbsPercent}%` : '—'}</span>
-            </div>
-            <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden mb-1.5">
-              <div
-                className="h-full bg-blue-500 rounded-full transition-all duration-500"
-                style={{ width: `${carbsPercent}%` }}
-              />
-            </div>
-            <div className="text-[10px] font-mono text-zinc-400">
-              {hasStats ? (
-                <>
-                  <span className="font-bold text-zinc-200">{carbsEaten}</span>
-                  <span> / {macroTarget.carbsGrams}g</span>
-                </>
-              ) : (
-                <span>—</span>
-              )}
-            </div>
-          </div>
 
-          <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-2.5">
-            <div className="flex items-center justify-between text-[11px] mb-1">
-              <span className="font-semibold text-amber-400">Fat</span>
-              <span className="text-zinc-500 font-mono text-[10px]">{hasStats ? `${fatPercent}%` : '—'}</span>
-            </div>
-            <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden mb-1.5">
-              <div
-                className="h-full bg-amber-500 rounded-full transition-all duration-500"
-                style={{ width: `${fatPercent}%` }}
-              />
-            </div>
-            <div className="text-[10px] font-mono text-zinc-400">
-              {hasStats ? (
-                <>
-                  <span className="font-bold text-zinc-200">{fatEaten}</span>
-                  <span> / {macroTarget.fatGrams}g</span>
-                </>
-              ) : (
-                <span>—</span>
-              )}
-            </div>
-          </div>
+        <div className="space-y-2.5" data-testid="diary-macro-progress-bars">
+          {(
+            [
+              {
+                key: 'protein',
+                label: 'Protein',
+                eaten: proteinEaten,
+                target: macroTarget.proteinGrams,
+                bar: proteinBar
+              },
+              {
+                key: 'carbs',
+                label: 'Carbs',
+                eaten: carbsEaten,
+                target: macroTarget.carbsGrams,
+                bar: carbsBar
+              },
+              {
+                key: 'fat',
+                label: 'Fat',
+                eaten: fatEaten,
+                target: macroTarget.fatGrams,
+                bar: fatBar
+              }
+            ] as const
+          ).map((macro) => {
+            const fillColorClass =
+              macro.bar.status === 'amber'
+                ? 'bg-amber-500'
+                : macro.bar.status === 'green'
+                ? 'bg-emerald-500'
+                : 'bg-red-500';
+            const textAccentClass =
+              macro.bar.status === 'amber'
+                ? 'text-amber-400'
+                : macro.bar.status === 'green'
+                ? 'text-emerald-400'
+                : 'text-red-400';
 
-          <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-2.5">
-            <div className="flex items-center justify-between text-[11px] mb-1">
-              <span className="font-semibold text-red-400">Protein</span>
-              <span className="text-zinc-500 font-mono text-[10px]">{hasStats ? `${proteinPercent}%` : '—'}</span>
-            </div>
-            <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden mb-1.5">
+            return (
               <div
-                className="h-full bg-red-500 rounded-full transition-all duration-500"
-                style={{ width: `${proteinPercent}%` }}
-              />
-            </div>
-            <div className="text-[10px] font-mono text-zinc-400">
-              {hasStats ? (
-                <>
-                  <span className="font-bold text-zinc-200">{proteinEaten}</span>
-                  <span> / {macroTarget.proteinGrams}g</span>
-                </>
-              ) : (
-                <span>—</span>
-              )}
-            </div>
-          </div>
+                key={macro.key}
+                data-testid={`macro-bar-${macro.key}`}
+                data-status={macro.bar.status}
+                className="bg-zinc-950/75 border border-zinc-800 rounded-xl p-2.5 space-y-1.5"
+              >
+                <div className="flex items-center justify-between text-xs">
+                  <span className={`font-semibold ${textAccentClass}`}>{macro.label}</span>
+                  <div className="flex items-center gap-2 font-mono text-xs">
+                    {hasStats ? (
+                      <>
+                        <span className="text-zinc-100 font-bold">
+                          {`${macro.eaten} / ${macro.target}g`}
+                        </span>
+                        <span className={`text-[10px] ${textAccentClass}`}>
+                          ({macro.bar.rawPct}%)
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-zinc-500">{macro.eaten}g</span>
+                    )}
+                  </div>
+                </div>
+
+                <div
+                  role="progressbar"
+                  aria-label={`${macro.label} progress`}
+                  aria-valuenow={hasStats ? macro.bar.widthPct : 0}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  className="w-full h-2.5 bg-zinc-800/90 rounded-md overflow-hidden"
+                >
+                  <div
+                    className={`h-full rounded-md transition-all duration-500 ${fillColorClass}`}
+                    style={{ width: `${hasStats ? macro.bar.widthPct : 0}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
         </div>
 
         <div className="grid grid-cols-2 gap-2.5 pt-0.5">
-          <div className="bg-zinc-950/70 border border-orange-500/25 rounded-full px-3 py-1.5 flex items-center justify-between text-[11px]">
+          <div className="bg-zinc-950/70 border border-orange-500/25 rounded-xl px-3 py-1.5 flex items-center justify-between text-[11px]">
             <div className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-orange-500 shrink-0" />
+              <span className="w-2 h-2 rounded-sm bg-orange-500 shrink-0" />
               <span className="font-semibold text-orange-400">Sodium</span>
             </div>
             <div className="font-mono text-[10px] text-zinc-400">
@@ -1205,9 +1252,9 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
             </div>
           </div>
 
-          <div className="bg-zinc-950/70 border border-pink-500/25 rounded-full px-3 py-1.5 flex items-center justify-between text-[11px]">
+          <div className="bg-zinc-950/70 border border-pink-500/25 rounded-xl px-3 py-1.5 flex items-center justify-between text-[11px]">
             <div className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-pink-500 shrink-0" />
+              <span className="w-2 h-2 rounded-sm bg-pink-500 shrink-0" />
               <span className="font-semibold text-pink-400">Sugar</span>
             </div>
             <div className="font-mono text-[10px] text-zinc-400">

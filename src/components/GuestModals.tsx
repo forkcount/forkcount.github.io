@@ -247,3 +247,114 @@ export const MilestoneConfettiModal: React.FC = () => {
     </div>
   );
 };
+
+export const GamificationCelebrations: React.FC = () => {
+  const {
+    showConfettiBurst,
+    celebrationToasts,
+    dismissCelebrationToast,
+    streakCelebrationDays,
+    dismissStreakCelebration
+  } = useApp();
+
+  const streakCopy: Record<number, { title: string; subtitle: string }> = {
+    7: {
+      title: '7-Day Streak Unlocked!',
+      subtitle: 'One full week of consistent meal logging. Habits are built one day at a time.'
+    },
+    30: {
+      title: '30-Day Streak Reached!',
+      subtitle: 'Thirty consecutive days logged. Your consistency is driving real momentum.'
+    },
+    100: {
+      title: '100-Day Streak Legend!',
+      subtitle: 'One hundred days in a row. Elite discipline and lasting nutritional awareness.'
+    }
+  };
+
+  const activeStreakInfo = streakCelebrationDays
+    ? streakCopy[streakCelebrationDays] || {
+        title: `${streakCelebrationDays}-Day Streak!`,
+        subtitle: `You have logged meals for ${streakCelebrationDays} consecutive days.`
+      }
+    : null;
+
+  return (
+    <>
+      {showConfettiBurst && (
+        <div className="confetti-layer no-print" aria-hidden="true">
+          {Array.from({ length: 24 }).map((_, idx) => (
+            <span key={idx} className="confetti-piece" />
+          ))}
+        </div>
+      )}
+
+      {celebrationToasts.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-[92] flex flex-col items-center gap-2 w-[92%] max-w-xs pointer-events-none no-print"
+        >
+          {celebrationToasts.map((toast) => (
+            <div
+              key={toast.id}
+              className={`forkcount-toast-anim pointer-events-auto w-full px-4 py-2.5 rounded-xl border shadow-2xl flex items-center justify-between gap-2 text-xs font-bold ${
+                toast.variant === 'target'
+                  ? 'bg-emerald-950/95 border-emerald-400/60 text-emerald-200'
+                  : 'bg-teal-950/95 border-teal-400/60 text-teal-200'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{toast.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => dismissCelebrationToast(toast.id)}
+                aria-label="Dismiss celebration notice"
+                className="p-1 text-zinc-400 hover:text-zinc-100 rounded"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {streakCelebrationDays && activeStreakInfo && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={activeStreakInfo.title}
+          className="fixed inset-0 z-[94] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 no-print"
+        >
+          <div className="bg-zinc-900 border border-amber-500/50 rounded-2xl max-w-xs w-full p-6 text-center shadow-2xl space-y-4">
+            <div className="w-14 h-14 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center mx-auto text-2xl">
+              <span aria-hidden="true">🔥</span>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="text-[10px] font-mono uppercase tracking-widest text-amber-400 block">
+                Streak Milestone
+              </span>
+              <h3 className="font-display text-xl font-bold text-zinc-100">
+                {activeStreakInfo.title}
+              </h3>
+              <p className="text-xs text-zinc-300 leading-relaxed">
+                {activeStreakInfo.subtitle}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={dismissStreakCelebration}
+              className="w-full min-h-[44px] bg-teal-500 hover:bg-teal-400 text-zinc-950 font-bold rounded-xl text-xs transition-colors"
+            >
+              Keep Going
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};

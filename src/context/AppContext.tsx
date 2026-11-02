@@ -61,6 +61,11 @@ interface AppContextType {
   stopFasting: (markComplete?: boolean) => void;
   milestoneCelebration: number | null;
   dismissMilestone: () => void;
+  showConfettiBurst: boolean;
+  celebrationToasts: Array<{ id: string; message: string; variant: 'target' | 'protein' }>;
+  dismissCelebrationToast: (id: string) => void;
+  streakCelebrationDays: number | null;
+  dismissStreakCelebration: () => void;
   activeDate: string;
   setActiveDate: (date: string) => void;
   diaryItems: FoodItem[];
@@ -235,9 +240,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   });
 
-  // Milestone confetti (#34)
+  // Milestone confetti (#34) & Gamification Celebrations
   const [milestoneCelebration, setMilestoneCelebration] = useState<number | null>(null);
   const dismissMilestone = () => setMilestoneCelebration(null);
+  const [showConfettiBurst, setShowConfettiBurst] = useState<boolean>(false);
+  const confettiTimerRef = useRef<number | null>(null);
+  const [celebrationToasts, setCelebrationToasts] = useState<
+    Array<{ id: string; message: string; variant: 'target' | 'protein' }>
+  >([]);
+  const [streakCelebrationDays, setStreakCelebrationDays] = useState<number | null>(null);
+
+  const dismissCelebrationToast = useCallback((id: string) => {
+    setCelebrationToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushCelebrationToast = useCallback((message: string, variant: 'target' | 'protein') => {
+    const id = `celeb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setCelebrationToasts((prev) => {
+      if (prev.some((t) => t.message === message)) return prev;
+      return [...prev, { id, message, variant }];
+    });
+    window.setTimeout(() => {
+      setCelebrationToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const triggerCssConfetti = useCallback(() => {
+    setShowConfettiBurst(false);
+    window.requestAnimationFrame(() => {
+      setShowConfettiBurst(true);
+      if (confettiTimerRef.current) {
+        window.clearTimeout(confettiTimerRef.current);
+      }
+      confettiTimerRef.current = window.setTimeout(() => {
+        setShowConfettiBurst(false);
+      }, 3100);
+    });
+  }, []);
+
+  const dismissStreakCelebration = useCallback(() => {
+    setStreakCelebrationDays(null);
+  }, []);
 
   const openGuestLock = useCallback(() => setIsGuestLockOpen(true), []);
   const closeGuestLock = useCallback(() => setIsGuestLockOpen(false), []);
@@ -674,27 +717,104 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
   const closeAuthModal = useCallback(() => setIsAuthModalOpen(false), []);
 
+  const evaluateGamificationTriggers = useCallback(
+    async (
+      prevDayItems: FoodItem[],
+      nextDayItems: FoodItem[],
+      prevStreakVal: number
+    ) => {
+      const calTarget = macroTarget.calories;
+      const proTarget = macroTarget.proteinGrams;
+
+      const prevCalories = prevDayItems.reduce((acc, i) => acc + (i.calories || 0), 0);
+      const nextCalories = nextDayItems.reduce((acc, i) => acc + (i.calories || 0), 0);
+      const prevProtein = prevDayItems.reduce((acc, i) => acc + (i.protein || 0), 0);
+      const nextProtein = nextDayItems.reduce((acc, i) => acc + (i.protein || 0), 0);
+
+      // 1. Daily calories within ±5% of target -> CSS confetti burst + "Target hit!" toast
+      if (calTarget > 0) {
+        const minBand = calTarget * 0.95;
+        const maxBand = calTarget * 1.05;
+        const wasInBand = prevCalories >= minBand && prevCalories <= maxBand;
+        const nowInBand = nextCalories >= minBand && nextCalories <= maxBand;
+        if (nowInBand && !wasInBand) {
+          triggerCssConfetti();
+          pushCelebrationToast('Target hit!', 'target');
+          triggerHaptic('success');
+        }
+      }
+
+      // 2. Daily protein hits target -> "Protein goal reached!" toast
+      if (proTarget > 0) {
+        const hadProtein = prevProtein >= proTarget;
+        const hasProteinNow = nextProtein >= proTarget;
+        if (hasProteinNow && !hadProtein) {
+          pushCelebrationToast('Protein goal reached!', 'protein');
+          triggerHaptic('success');
+        }
+      }
+
+      // 3. Refresh streak & check 7, 30, 100 day streak celebration modal
+      try {
+        const streakRes = await api.recalculateAndPersistStreak();
+        setProfile((prev) => ({
+          ...prev,
+          currentStreak: streakRes.currentStreak,
+          longestStreak: streakRes.longestStreak,
+          lastLoggedDate: streakRes.lastLoggedDate || undefined
+        }));
+        setStats((prev) => ({
+          ...prev,
+          currentStreak: streakRes.currentStreak,
+          foodStreak: streakRes.currentStreak,
+          longestStreak: streakRes.longestStreak
+        }));
+
+        const nextS = streakRes.currentStreak;
+        if ((nextS === 7 || nextS === 30 || nextS === 100) && prevStreakVal < nextS) {
+          const seenKey = `forkcount_streak_modal_${userId || 'guest'}_${nextS}_${streakRes.lastLoggedDate || ''}`;
+          if (!localStorage.getItem(seenKey)) {
+            localStorage.setItem(seenKey, 'true');
+            setStreakCelebrationDays(nextS);
+            triggerCssConfetti();
+          }
+        }
+      } catch {
+        // ignore streak sync error
+      }
+    },
+    [macroTarget.calories, macroTarget.proteinGrams, pushCelebrationToast, triggerCssConfetti, userId]
+  );
+
   const addFoodItem = async (food: Omit<FoodItem, 'id' | 'userId' | 'createdAt'>): Promise<FoodItem> => {
     if (food.mealType) {
       setLastSelectedMeal(food.mealType);
     }
+    const prevStreak = profile.currentStreak ?? stats.currentStreak ?? stats.foodStreak ?? 0;
+    const prevDaySnapshot = food.date === activeDate ? [...diaryItems] : [];
     const item = await api.addFood(food);
     trackEventOnce('first_meal_logged');
     if (food.date === activeDate) {
-      setDiaryItems(prev => {
-        const next = [...prev, item];
-        const totalKcal = next.reduce((acc, i) => acc + i.calories, 0);
-        const burned = exercises.reduce((acc, e) => acc + e.caloriesBurned, 0);
-        const target = macroTarget.calories + burned;
-        if (Math.abs(totalKcal - target) <= 100) {
-          triggerHaptic('success');
-        } else {
-          triggerHaptic('medium');
-        }
-        return next;
-      });
+      const nextDaySnapshot = [...prevDaySnapshot, item];
+      setDiaryItems(nextDaySnapshot);
+      triggerHaptic('medium');
+      void evaluateGamificationTriggers(prevDaySnapshot, nextDaySnapshot, prevStreak);
     } else {
       triggerHaptic('medium');
+      void api.recalculateAndPersistStreak().then((streakRes) => {
+        setProfile((prev) => ({
+          ...prev,
+          currentStreak: streakRes.currentStreak,
+          longestStreak: streakRes.longestStreak,
+          lastLoggedDate: streakRes.lastLoggedDate || undefined
+        }));
+        setStats((prev) => ({
+          ...prev,
+          currentStreak: streakRes.currentStreak,
+          foodStreak: streakRes.currentStreak,
+          longestStreak: streakRes.longestStreak
+        }));
+      });
     }
     setAllDiaryItems(prev => [...prev, item]);
     loadGeneralData();
@@ -703,9 +823,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateFoodItem = async (id: string, updates: Partial<FoodItem>): Promise<void> => {
-    setDiaryItems(prev => prev.map(i => (i.id === id ? { ...i, ...updates } : i)));
+    const prevStreak = profile.currentStreak ?? stats.currentStreak ?? stats.foodStreak ?? 0;
+    const prevDaySnapshot = [...diaryItems];
+    const nextDaySnapshot = prevDaySnapshot.map(i => (i.id === id ? { ...i, ...updates } : i));
+    setDiaryItems(nextDaySnapshot);
     setAllDiaryItems(prev => prev.map(i => (i.id === id ? { ...i, ...updates } : i)));
     await api.updateFood(id, updates);
+    void evaluateGamificationTriggers(prevDaySnapshot, nextDaySnapshot, prevStreak);
   };
 
   const deleteFoodItem = async (id: string): Promise<void> => {
@@ -713,6 +837,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setDiaryItems(prev => prev.filter(i => i.id !== id));
     setAllDiaryItems(prev => prev.filter(i => i.id !== id));
     await api.deleteFood(id);
+    void api.recalculateAndPersistStreak().then((streakRes) => {
+      setProfile((prev) => ({
+        ...prev,
+        currentStreak: streakRes.currentStreak,
+        longestStreak: streakRes.longestStreak,
+        lastLoggedDate: streakRes.lastLoggedDate || undefined
+      }));
+      setStats((prev) => ({
+        ...prev,
+        currentStreak: streakRes.currentStreak,
+        foodStreak: streakRes.currentStreak,
+        longestStreak: streakRes.longestStreak
+      }));
+    });
     if (target) {
       showUndoToast(`Deleted "${target.name}"`, async () => {
         const { id: _id, userId: _u, createdAt: _c, ...rest } = target;
@@ -864,11 +1002,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const copyYesterdayMeals = async (mealType?: MealType): Promise<number> => {
+    const prevStreak = profile.currentStreak ?? stats.currentStreak ?? stats.foodStreak ?? 0;
+    const prevDaySnapshot = [...diaryItems];
     const res = await api.copyYesterday(activeDate, mealType);
     if (res.items && res.items.length > 0) {
       triggerHaptic('medium');
-      setDiaryItems(prev => [...prev, ...res.items]);
+      const nextDaySnapshot = [...prevDaySnapshot, ...res.items];
+      setDiaryItems(nextDaySnapshot);
       setAllDiaryItems(prev => [...prev, ...res.items]);
+      void evaluateGamificationTriggers(prevDaySnapshot, nextDaySnapshot, prevStreak);
     }
     loadGeneralData();
     return res.count;
@@ -1068,6 +1210,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         stopFasting,
         milestoneCelebration,
         dismissMilestone,
+        showConfettiBurst,
+        celebrationToasts,
+        dismissCelebrationToast,
+        streakCelebrationDays,
+        dismissStreakCelebration,
         activeDate,
         setActiveDate,
         diaryItems,

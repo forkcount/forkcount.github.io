@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import html2canvas from 'html2canvas';
 import {
   Calendar,
   Bookmark,
@@ -21,17 +22,62 @@ import {
   Printer,
   Pencil,
   Shield,
-  Info
+  Info,
+  Download,
+  Link2,
+  Loader2
 } from 'lucide-react';
 import { useApp } from '../context/AppContext.js';
 import { api } from '../services/api.js';
 import { trackEventOnce } from '../utils/analytics.js';
-import { formatWeight, calculateBmr } from '../utils/nutritionMath.js';
+import {
+  formatWeight,
+  calculateBmr,
+  calculateWeeklyMacroConsistency
+} from '../utils/nutritionMath.js';
 import { useDebounce, getDateBounds } from '../utils/validation.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { SwipeableItem } from './SwipeableItem.js';
 import { formatLocalDate, parseLocalDate } from '../utils/dateUtils.js';
+import { encodeShareWeekSnapshot } from './ShareWeekPage.js';
 import type { MealTemplate, SavedFood, SavedRecipe, FoodItem, MealType } from '../types/index.js';
+
+function normalizeModernCssColorsForHtml2Canvas(clonedDoc: Document) {
+  try {
+    const canvas = clonedDoc.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const toRgb = (cssColor: string): string => {
+      try {
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = '#000000';
+        ctx.fillStyle = cssColor;
+        ctx.fillRect(0, 0, 1, 1);
+        const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+        if (a === 0) return 'rgba(0, 0, 0, 0)';
+        if (a < 255) {
+          return `rgba(${r}, ${g}, ${b}, ${Math.round((a / 255) * 100) / 100})`;
+        }
+        return `rgb(${r}, ${g}, ${b})`;
+      } catch {
+        return '#18181b';
+      }
+    };
+
+    const styleEls = Array.from(clonedDoc.querySelectorAll('style'));
+    for (const styleEl of styleEls) {
+      const txt = styleEl.textContent || '';
+      if (txt.includes('oklch(') || txt.includes('oklab(')) {
+        styleEl.textContent = txt.replace(/okl(?:ch|ab)\([^)]+\)/g, (match) => toRgb(match));
+      }
+    }
+  } catch {
+    // ignore normalization fallback
+  }
+}
 
 export const ReportsTab: React.FC = () => {
   const {
@@ -40,6 +86,7 @@ export const ReportsTab: React.FC = () => {
     setActiveDate,
     macroTarget,
     profile,
+    stats,
     weights,
     allHabits,
     cravings,
@@ -48,6 +95,10 @@ export const ReportsTab: React.FC = () => {
     showUndoToast,
     updateUserProfile
   } = useApp();
+
+  const weeklyShareCardRef = useRef<HTMLDivElement | null>(null);
+  const [isGeneratingSharePng, setIsGeneratingSharePng] = useState(false);
+  const [includeNameInShare, setIncludeNameInShare] = useState(false);
 
   const [isEditingTarget, setIsEditingTarget] = useState(false);
   const [customTargetInput, setCustomTargetInput] = useState('');
@@ -169,6 +220,12 @@ export const ReportsTab: React.FC = () => {
   const avgCarbs = Math.round((past7Days.reduce((s, d) => s + d.carbs, 0) / loggedDaysCount) * 10) / 10;
   const avgFat = Math.round((past7Days.reduce((s, d) => s + d.fat, 0) / loggedDaysCount) * 10) / 10;
   const avgProtein = Math.round((past7Days.reduce((s, d) => s + d.protein, 0) / loggedDaysCount) * 10) / 10;
+
+  // Weekly Macro Consistency Score (±20% across calories, protein, carbs, fat over 7 days)
+  const weeklyConsistency = useMemo(
+    () => calculateWeeklyMacroConsistency(past7Days, macroTarget),
+    [past7Days, macroTarget]
+  );
 
   // #28, #29, #30, #31, #32 Daily Nutrition Deep-Dive (Protein/kg, Fiber, Sugar, Sodium, Micronutrients)
   const activeDayItems = allEntries.filter(e => e.date === activeDate);
@@ -493,6 +550,132 @@ export const ReportsTab: React.FC = () => {
     f.name.toLowerCase().includes(debouncedSavedSearch.toLowerCase())
   );
 
+  // Share my week: render weekly report card as PNG via html2canvas -> navigator.share or download forkcount-week.png
+  const handleShareMyWeekImage = async () => {
+    const el = weeklyShareCardRef.current;
+    if (!el || isGeneratingSharePng) return;
+    setIsGeneratingSharePng(true);
+    try {
+      const canvas = await html2canvas(el, {
+        backgroundColor: '#09090b',
+        scale: 2,
+        useCORS: true,
+        logging: false,
+        onclone: normalizeModernCssColorsForHtml2Canvas
+      });
+
+      const blob: Blob | null = await new Promise((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+      if (!blob) {
+        throw new Error('Could not generate weekly PNG image.');
+      }
+
+      const file = new File([blob], 'forkcount-week.png', { type: 'image/png' });
+      const navAny = typeof navigator !== 'undefined' ? (navigator as any) : null;
+      if (
+        navAny &&
+        typeof navAny.share === 'function' &&
+        typeof navAny.canShare === 'function' &&
+        navAny.canShare({ files: [file] })
+      ) {
+        try {
+          await navAny.share({
+            title: 'My ForkCount Week',
+            text: `Weekly macro consistency: ${weeklyConsistency.score}%`,
+            files: [file]
+          });
+          setNotification('Shared weekly report image!');
+          setTimeout(() => setNotification(null), 3000);
+          return;
+        } catch (shareErr: any) {
+          if (shareErr?.name === 'AbortError') return;
+        }
+      }
+
+      // Desktop / fallback download as forkcount-week.png
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'forkcount-week.png';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 2500);
+      setNotification('Downloaded forkcount-week.png!');
+      setTimeout(() => setNotification(null), 3000);
+    } catch (err: any) {
+      setNotification(err?.message || 'Failed to export weekly image.');
+      setTimeout(() => setNotification(null), 3000);
+    } finally {
+      setIsGeneratingSharePng(false);
+    }
+  };
+
+  // Copy link to my week: read-only public URL at /share/{userId}?w=... with zero personal data
+  const handleCopyWeekLink = async () => {
+    const safeShareId =
+      userId && !userId.includes('@') && !userId.startsWith('guest')
+        ? userId
+        : 'weekly';
+    const candidateName =
+      includeNameInShare && profile.name && !profile.name.includes('@')
+        ? profile.name
+        : undefined;
+    const activeStreakVal =
+      profile.currentStreak ?? stats?.currentStreak ?? stats?.foodStreak ?? 0;
+
+    const encoded = encodeShareWeekSnapshot(
+      {
+        generatedAt: formatLocalDate(),
+        displayName: candidateName,
+        avgCalories,
+        targetCalories: macroTarget.calories,
+        avgProtein,
+        proteinTarget: macroTarget.proteinGrams,
+        avgCarbs,
+        carbsTarget: macroTarget.carbsGrams,
+        avgFat,
+        fatTarget: macroTarget.fatGrams,
+        consistencyScore: weeklyConsistency.score,
+        streak: activeStreakVal,
+        unitSystem: profile.unitSystem,
+        days: past7Days.map((d) => ({
+          label: d.label,
+          calories: d.calories,
+          isOver: d.isOver
+        })),
+        weights: smoothedWeights.slice(-7).map((w) => ({
+          date: w.date,
+          smoothedKg: w.smoothedKg
+        }))
+      },
+      includeNameInShare
+    );
+
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'https://forkcount.github.io';
+    const shareUrl = `${origin}/share/${encodeURIComponent(safeShareId)}?w=${encoded}`;
+
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setNotification('Copied read-only week link to clipboard!');
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = shareUrl;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setNotification('Copied read-only week link to clipboard!');
+    }
+    setTimeout(() => setNotification(null), 3500);
+  };
+
   if (isLoadingReports) {
     return (
       <div className="space-y-4 pb-8 max-w-md mx-auto animate-pulse" aria-label="Loading reports">
@@ -626,6 +809,125 @@ export const ReportsTab: React.FC = () => {
               </SwipeableItem>
             );
           })}
+        </div>
+      </div>
+
+      {/* WEEKLY CONSISTENCY & SHAREABLE WEEKLY REPORT CARD */}
+      <div className="space-y-2.5">
+        <div
+          ref={weeklyShareCardRef}
+          data-testid="weekly-report-share-card"
+          className="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-5 shadow-xl space-y-4"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-zinc-100">Weekly Consistency &amp; Summary</h3>
+              <span className="text-[11px] text-zinc-500">
+                7-day macro adherence within ±20% of target
+              </span>
+            </div>
+
+            <span
+              data-testid="weekly-consistency-badge"
+              data-tier={weeklyConsistency.tier}
+              className={`px-2.5 py-1 rounded-lg border text-xs font-mono font-bold shrink-0 ${
+                weeklyConsistency.tier === 'red'
+                  ? 'bg-red-500/15 text-red-400 border-red-500/40'
+                  : weeklyConsistency.tier === 'amber'
+                  ? 'bg-amber-500/15 text-amber-400 border-amber-500/40'
+                  : 'bg-emerald-500/15 text-emerald-400 border-emerald-500/40'
+              }`}
+            >
+              {`Consistency: ${weeklyConsistency.score}%`}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-4 gap-2 text-center font-mono">
+            <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-2.5">
+              <span className="text-[10px] font-sans text-zinc-500 uppercase block">Avg kcal</span>
+              <span className="text-xs font-bold text-teal-400">{avgCalories}</span>
+              <span className="text-[9px] text-zinc-500 block">/ {macroTarget.calories}</span>
+            </div>
+            <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-2.5">
+              <span className="text-[10px] font-sans text-zinc-500 uppercase block">Protein</span>
+              <span className="text-xs font-bold text-zinc-100">{avgProtein}g</span>
+              <span className="text-[9px] text-zinc-500 block">/ {macroTarget.proteinGrams}g</span>
+            </div>
+            <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-2.5">
+              <span className="text-[10px] font-sans text-zinc-500 uppercase block">Carbs</span>
+              <span className="text-xs font-bold text-zinc-100">{avgCarbs}g</span>
+              <span className="text-[9px] text-zinc-500 block">/ {macroTarget.carbsGrams}g</span>
+            </div>
+            <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-2.5">
+              <span className="text-[10px] font-sans text-zinc-500 uppercase block">Fat</span>
+              <span className="text-xs font-bold text-zinc-100">{avgFat}g</span>
+              <span className="text-[9px] text-zinc-500 block">/ {macroTarget.fatGrams}g</span>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400 pt-1 border-t border-zinc-800/80">
+            <span>
+              Weight trend:{' '}
+              <strong className="text-zinc-200">
+                {smoothedWeights.length >= 2
+                  ? (() => {
+                      const recent = smoothedWeights.slice(-7);
+                      const delta =
+                        Math.round(
+                          (recent[recent.length - 1].smoothedKg - recent[0].smoothedKg) * 10
+                        ) / 10;
+                      return `${delta > 0 ? '+' : ''}${formatWeight(delta, profile.unitSystem)}`;
+                    })()
+                  : 'Log 2+ weigh-ins'}
+              </strong>
+            </span>
+            <span className="text-teal-400">ForkCount</span>
+          </div>
+        </div>
+
+        {/* Share Week Controls */}
+        <div className="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-3.5 shadow-xl space-y-2.5 no-print">
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              disabled={isGeneratingSharePng}
+              onClick={handleShareMyWeekImage}
+              className="py-2.5 px-3 bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-zinc-950 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-colors"
+            >
+              {isGeneratingSharePng ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Rendering...</span>
+                </>
+              ) : (
+                <>
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Share my week</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopyWeekLink}
+              className="py-2.5 px-3 bg-zinc-950 hover:bg-zinc-850 border border-teal-500/40 text-teal-300 font-semibold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <Link2 className="w-3.5 h-3.5 text-teal-400" />
+              <span>Copy link to my week</span>
+            </button>
+          </div>
+
+          {Boolean(profile.name && !profile.name.includes('@')) && (
+            <label className="flex items-center gap-2 text-[11px] text-zinc-400 cursor-pointer select-none px-0.5">
+              <input
+                type="checkbox"
+                checked={includeNameInShare}
+                onChange={(e) => setIncludeNameInShare(e.target.checked)}
+                className="rounded border-zinc-700 bg-zinc-950 text-teal-500 focus:ring-teal-500"
+              />
+              <span>Include my display name ({profile.name}) on public link</span>
+            </label>
+          )}
         </div>
       </div>
 

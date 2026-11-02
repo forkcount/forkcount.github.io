@@ -63,6 +63,17 @@ interface UsdaSearchFoodCard {
   fat: number;
 }
 
+interface PhotoFoodCardItem {
+  id: string;
+  name: string;
+  baseGrams: number;
+  grams: number;
+  baseKcal: number;
+  baseProtein: number;
+  baseCarbs: number;
+  baseFat: number;
+}
+
 export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, defaultMeal }) => {
   const {
     activeDate,
@@ -113,10 +124,17 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
   const [menuAdjustments, setMenuAdjustments] = useState<Record<string, number>>({}); // multiplier e.g. 1.0
   const [addedDishIds, setAddedDishIds] = useState<Record<string, boolean>>({});
 
+  // Photo Log State (Supabase Edge Function `analyze-food-photo`)
+  const [isAnalyzingFoodPhoto, setIsAnalyzingFoodPhoto] = useState(false);
+  const [photoFoodItems, setPhotoFoodItems] = useState<PhotoFoodCardItem[]>([]);
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
+  const [isLoggingPhotoItems, setIsLoggingPhotoItems] = useState(false);
+
   // Barcode quick scanner
   const [isBarcodeOpen, setIsBarcodeOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const foodPhotoInputRef = useRef<HTMLInputElement>(null);
 
   // Remaining macros & user goal for menu recommendations
   const remainingMacros = useMemo(() => {
@@ -179,6 +197,10 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
       setUsdaRateLimited(false);
       setHasSelectedUsdaItem(false);
       hasSelectedUsdaItemRef.current = false;
+      setIsAnalyzingFoodPhoto(false);
+      setPhotoFoodItems([]);
+      setPhotoPreviewUrl(null);
+      setIsLoggingPhotoItems(false);
     }
   }, [isOpen, defaultMeal, lastSelectedMeal]);
 
@@ -575,7 +597,7 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
           setFormError(null);
         } else {
           setParsedResult(null);
-          setFormError(`Product not found. You can type the food instead. (Barcode: ${cleanCode})`);
+          setFormError('Product not found. Try searching by name.');
         }
       }, 300);
       return () => clearTimeout(timer);
@@ -794,6 +816,132 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
       setFormError(err?.message || 'Failed to save meal.');
     } finally {
       setIsSavingMeal(false);
+    }
+  };
+
+  // Compress/resize food photo before sending to Edge Function / API
+  const compressImageFileToBase64 = (file: File): Promise<{ dataUrl: string; mimeType: string }> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Failed to read image file.'));
+      reader.onload = () => {
+        const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+        if (!rawDataUrl) {
+          reject(new Error('Empty image file.'));
+          return;
+        }
+        const img = new Image();
+        img.onerror = () => resolve({ dataUrl: rawDataUrl, mimeType: file.type || 'image/jpeg' });
+        img.onload = () => {
+          try {
+            const maxDim = 1024;
+            let width = img.width || 800;
+            let height = img.height || 800;
+            if (width > maxDim || height > maxDim) {
+              const ratio = Math.min(maxDim / width, maxDim / height);
+              width = Math.max(1, Math.round(width * ratio));
+              height = Math.max(1, Math.round(height * ratio));
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              resolve({ dataUrl: rawDataUrl, mimeType: file.type || 'image/jpeg' });
+              return;
+            }
+            ctx.drawImage(img, 0, 0, width, height);
+            const compressed = canvas.toDataURL('image/jpeg', 0.82);
+            resolve({ dataUrl: compressed, mimeType: 'image/jpeg' });
+          } catch {
+            resolve({ dataUrl: rawDataUrl, mimeType: file.type || 'image/jpeg' });
+          }
+        };
+        img.src = rawDataUrl;
+      };
+      reader.readAsDataURL(file);
+    });
+  };
+
+  // Photo Log upload & AI vision analysis (`analyze-food-photo`)
+  const handleFoodPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || isAnalyzingFoodPhoto) return;
+
+    if (isGuest && !consumeGuestAiCall()) {
+      openGuestLock();
+      return;
+    }
+
+    setFormError(null);
+    setIsAnalyzingFoodPhoto(true);
+    setPhotoFoodItems([]);
+
+    try {
+      const { dataUrl, mimeType } = await compressImageFileToBase64(file);
+      setPhotoPreviewUrl(dataUrl);
+      const res = await api.analyzeFoodPhoto(dataUrl, mimeType);
+      const detected = Array.isArray(res?.items) ? res.items : [];
+      if (detected.length === 0) {
+        setFormError('No food items recognized in photo. Try a clearer angle or type the food name.');
+      } else {
+        setPhotoFoodItems(
+          detected.map((it, idx) => {
+            const safeGrams = Math.max(1, Math.round(Number(it.grams) || 100));
+            return {
+              id: `photo_food_${Date.now()}_${idx}`,
+              name: String(it.name || 'Food').trim(),
+              baseGrams: safeGrams,
+              grams: safeGrams,
+              baseKcal: Math.max(0, Math.round(Number(it.kcal) || 0)),
+              baseProtein: Math.max(0, Math.round((Number(it.protein) || 0) * 10) / 10),
+              baseCarbs: Math.max(0, Math.round((Number(it.carbs) || 0) * 10) / 10),
+              baseFat: Math.max(0, Math.round((Number(it.fat) || 0) * 10) / 10)
+            };
+          })
+        );
+      }
+    } catch (err: any) {
+      setFormError(err?.message || 'Could not analyze food photo. Please try again.');
+    } finally {
+      setIsAnalyzingFoodPhoto(false);
+    }
+  };
+
+  // Confirm Photo Log editable cards -> write to diary_entries
+  const handleConfirmPhotoItems = async () => {
+    if (photoFoodItems.length === 0 || isLoggingPhotoItems) return;
+    setIsLoggingPhotoItems(true);
+    setFormError(null);
+    try {
+      for (const item of photoFoodItems) {
+        const safeGrams = Math.max(1, Math.round(Number(item.grams) || item.baseGrams || 100));
+        const ratio = item.baseGrams > 0 ? safeGrams / item.baseGrams : 1;
+        const scaledKcal = Math.max(0, Math.round(item.baseKcal * ratio));
+        const scaledProtein = Math.max(0, Math.round(item.baseProtein * ratio * 10) / 10);
+        const scaledCarbs = Math.max(0, Math.round(item.baseCarbs * ratio * 10) / 10);
+        const scaledFat = Math.max(0, Math.round(item.baseFat * ratio * 10) / 10);
+
+        await addFoodItem({
+          name: item.name.trim() || 'Food Item',
+          calories: scaledKcal,
+          protein: scaledProtein,
+          carbs: scaledCarbs,
+          fat: scaledFat,
+          serving: `${safeGrams}g`,
+          mealType,
+          date: activeDate,
+          source: 'photo'
+        });
+      }
+      setPhotoFoodItems([]);
+      setPhotoPreviewUrl(null);
+      setIsSubmitted(true);
+      onClose();
+    } catch (err: any) {
+      setFormError(err?.message || 'Failed to save photo items to diary.');
+      setIsLoggingPhotoItems(false);
     }
   };
 
@@ -1162,6 +1310,15 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
             /* SMART AI BOX (The Only Input) */
             <div className="space-y-4">
               <div className="space-y-2.5">
+                <input
+                  ref={foodPhotoInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  className="hidden"
+                  onChange={handleFoodPhotoUpload}
+                />
+
                 <SmartAiFoodInput
                   value={inputText}
                   onRawChange={(val) => {
@@ -1195,7 +1352,186 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
                   isListening={isListening}
                   speechSupported={speechSupported}
                   onToggleSpeech={toggleSpeechRecognition}
+                  onTakePhoto={() => foodPhotoInputRef.current?.click()}
+                  isAnalyzingPhoto={isAnalyzingFoodPhoto}
                 />
+
+                {/* Quick Camera & Barcode Row directly next to Smart AI Input */}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={isAnalyzingFoodPhoto}
+                    onClick={() => foodPhotoInputRef.current?.click()}
+                    className="py-2.5 px-3 rounded-xl bg-zinc-950 hover:bg-zinc-850 disabled:opacity-50 border border-teal-500/35 text-teal-300 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                  >
+                    {isAnalyzingFoodPhoto ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin text-teal-400" />
+                        <span>Analyzing Photo...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Camera className="w-4 h-4 text-teal-400" />
+                        <span>Take Photo</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsBarcodeOpen(true)}
+                    className="py-2.5 px-3 rounded-xl bg-zinc-950 hover:bg-zinc-850 border border-zinc-800 hover:border-teal-500/40 text-zinc-200 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Scan className="w-4 h-4 text-teal-400" />
+                    <span>Scan Barcode</span>
+                  </button>
+                </div>
+
+                {/* PHOTO LOG ANALYSIS & EDITABLE CARDS */}
+                {isAnalyzingFoodPhoto && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="p-4 bg-zinc-950 border border-teal-500/35 rounded-2xl flex items-center gap-3 text-xs text-teal-300"
+                  >
+                    {photoPreviewUrl && (
+                      <img
+                        src={photoPreviewUrl}
+                        alt="Selected meal"
+                        className="w-12 h-12 rounded-xl object-cover border border-zinc-800 shrink-0"
+                      />
+                    )}
+                    <div className="flex items-center gap-2 font-semibold">
+                      <Loader2 className="w-4 h-4 animate-spin text-teal-400 shrink-0" />
+                      <span>Identifying foods and estimating portion weights...</span>
+                    </div>
+                  </div>
+                )}
+
+                {!isAnalyzingFoodPhoto && photoFoodItems.length > 0 && (
+                  <div className="bg-zinc-950 border border-teal-500/40 rounded-2xl p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {photoPreviewUrl && (
+                          <img
+                            src={photoPreviewUrl}
+                            alt="Meal preview"
+                            className="w-10 h-10 rounded-lg object-cover border border-zinc-800 shrink-0"
+                          />
+                        )}
+                        <div>
+                          <span className="text-xs font-bold text-teal-300 block">
+                            Photo Analysis ({photoFoodItems.length} {photoFoodItems.length === 1 ? 'item' : 'items'})
+                          </span>
+                          <span className="text-[11px] text-zinc-400">
+                            Adjust grams below before confirming
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPhotoFoodItems([]);
+                          setPhotoPreviewUrl(null);
+                        }}
+                        className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-200 transition-colors"
+                        aria-label="Clear photo analysis"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="space-y-2">
+                      {photoFoodItems.map((item) => {
+                        const ratio = item.baseGrams > 0 ? item.grams / item.baseGrams : 1;
+                        const dispKcal = Math.max(0, Math.round(item.baseKcal * ratio));
+                        const dispP = Math.max(0, Math.round(item.baseProtein * ratio * 10) / 10);
+                        const dispC = Math.max(0, Math.round(item.baseCarbs * ratio * 10) / 10);
+                        const dispF = Math.max(0, Math.round(item.baseFat * ratio * 10) / 10);
+
+                        return (
+                          <div
+                            key={item.id}
+                            className="p-3 bg-zinc-900 border border-zinc-800 rounded-xl space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <input
+                                type="text"
+                                value={item.name}
+                                onChange={(e) => {
+                                  const nextName = e.target.value;
+                                  setPhotoFoodItems((prev) =>
+                                    prev.map((p) => (p.id === item.id ? { ...p, name: nextName } : p))
+                                  );
+                                }}
+                                aria-label="Food item name"
+                                className="flex-1 bg-transparent text-xs font-bold text-zinc-100 focus:outline-none focus:border-b focus:border-teal-500"
+                              />
+                              <span className="text-xs font-mono font-bold text-teal-400 shrink-0">
+                                {dispKcal} kcal
+                              </span>
+                              {photoFoodItems.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPhotoFoodItems((prev) => prev.filter((p) => p.id !== item.id))
+                                  }
+                                  className="p-1 text-zinc-500 hover:text-rose-400 transition-colors"
+                                  aria-label={`Remove ${item.name}`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pt-1 border-t border-zinc-800/80">
+                              <div className="text-[11px] font-mono text-zinc-400">
+                                {dispP}g P · {dispC}g C · {dispF}g F
+                              </div>
+
+                              <label className="flex items-center gap-1.5 text-xs font-mono text-zinc-300">
+                                <span className="text-[10px] text-zinc-500">Portion:</span>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  max="5000"
+                                  value={item.grams}
+                                  onChange={(e) => {
+                                    const nextGrams = Math.max(1, parseInt(e.target.value, 10) || 1);
+                                    setPhotoFoodItems((prev) =>
+                                      prev.map((p) => (p.id === item.id ? { ...p, grams: nextGrams } : p))
+                                    );
+                                  }}
+                                  className="w-16 bg-zinc-950 border border-zinc-700 focus:border-teal-500 rounded-lg px-2 py-1 text-right text-xs font-mono text-teal-300 focus:outline-none"
+                                />
+                                <span className="text-[11px] text-zinc-400">g</span>
+                              </label>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isLoggingPhotoItems}
+                      onClick={handleConfirmPhotoItems}
+                      className="w-full py-2.5 px-4 bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-zinc-950 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-colors shadow-lg shadow-teal-500/20"
+                    >
+                      {isLoggingPhotoItems ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Saving to {mealType}...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Check className="w-4 h-4" />
+                          <span>Confirm &amp; Log Photo to {mealType}</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
 
                 {formError && (
                   <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-xs text-rose-300 flex items-center gap-2">
@@ -1647,24 +1983,70 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
       <BarcodeScannerModal
         isOpen={isBarcodeOpen}
         onClose={() => setIsBarcodeOpen(false)}
-        onDetected={async (barcodeQuery, product) => {
+        onDetected={async (_barcodeQuery, product, chosenGrams, confirmDirectLog) => {
           setIsBarcodeOpen(false);
           setFormError(null);
           if (product) {
+            const safeGrams = Math.max(
+              1,
+              Math.round(Number(chosenGrams) || product.servingGrams || 100)
+            );
+            const scale = safeGrams / 100;
+            const scaledKcal = Math.round((product.caloriesPer100g || 0) * scale);
+            const scaledProtein = Math.round((product.proteinPer100g || 0) * scale * 10) / 10;
+            const scaledCarbs = Math.round((product.carbsPer100g || 0) * scale * 10) / 10;
+            const scaledFat = Math.round((product.fatPer100g || 0) * scale * 10) / 10;
+            const scaledFiber = product.fiberPer100g
+              ? Math.round(product.fiberPer100g * scale * 10) / 10
+              : 0;
+            const scaledSugar = product.sugarPer100g
+              ? Math.round(product.sugarPer100g * scale * 10) / 10
+              : 0;
+            const scaledSodium = product.sodiumMgPer100g
+              ? Math.round(product.sodiumMgPer100g * scale)
+              : 0;
+
+            if (confirmDirectLog) {
+              try {
+                setIsSaving(true);
+                await addFoodItem({
+                  name: product.name,
+                  calories: scaledKcal,
+                  protein: scaledProtein,
+                  carbs: scaledCarbs,
+                  fat: scaledFat,
+                  fiber: scaledFiber,
+                  sugar: scaledSugar,
+                  sodium: scaledSodium,
+                  serving: `${safeGrams}g`,
+                  mealType,
+                  date: activeDate,
+                  source: 'packaged'
+                });
+                setIsSubmitted(true);
+                onClose();
+                return;
+              } catch (err: any) {
+                setFormError(err?.message || 'Failed to log scanned product.');
+                setIsSaving(false);
+                return;
+              }
+            }
+
             setInputText(product.name);
             const item: DecipheredFoodItem = {
               rawText: product.name,
               name: product.name,
-              grams: product.servingGrams,
+              grams: safeGrams,
               needsWeightConfirmation: false,
-              servingLabel: product.servingLabel,
-              calories: product.totalCalories,
-              protein: product.totalProtein,
-              carbs: product.totalCarbs,
-              fat: product.totalFat,
-              fiber: product.fiberPer100g ? Math.round(product.fiberPer100g * (product.servingGrams / 100) * 10) / 10 : 0,
-              sugar: product.sugarPer100g ? Math.round(product.sugarPer100g * (product.servingGrams / 100) * 10) / 10 : 0,
-              sodiumMg: product.sodiumMgPer100g ? Math.round(product.sodiumMgPer100g * (product.servingGrams / 100)) : 0,
+              servingLabel: `${safeGrams}g`,
+              calories: scaledKcal,
+              protein: scaledProtein,
+              carbs: scaledCarbs,
+              fat: scaledFat,
+              fiber: scaledFiber,
+              sugar: scaledSugar,
+              sodiumMg: scaledSodium,
               caffeineMg: 0,
               standardDrinks: 0,
               caloriesPer100g: product.caloriesPer100g,
@@ -1685,13 +2067,13 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
               isExtremeCalorieMeal: false,
               usedFallbackReference: false,
               referenceDailyGoal: macroTarget?.calories || 2000,
-              totalCalories: product.totalCalories,
-              totalProtein: product.totalProtein,
-              totalCarbs: product.totalCarbs,
-              totalFat: product.totalFat,
-              totalFiber: item.fiber,
-              totalSugar: item.sugar,
-              totalSodiumMg: item.sodiumMg,
+              totalCalories: scaledKcal,
+              totalProtein: scaledProtein,
+              totalCarbs: scaledCarbs,
+              totalFat: scaledFat,
+              totalFiber: scaledFiber,
+              totalSugar: scaledSugar,
+              totalSodiumMg: scaledSodium,
               totalCaffeineMg: 0,
               totalStandardDrinks: 0,
               healthRating: 8,
@@ -1704,7 +2086,7 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
             setGramOverrides({});
           } else {
             setParsedResult(null);
-            setFormError(`Product not found. You can type the food instead. (Barcode: ${barcodeQuery})`);
+            setFormError('Product not found. Try searching by name.');
           }
         }}
       />
