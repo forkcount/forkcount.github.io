@@ -139,6 +139,9 @@ function cleanUndefinedForSupabase(obj: any): any {
   return obj;
 }
 
+const PROFILES_COLUMNS =
+  'id, username, email, name, gender, age, height_cm, current_weight_kg, goal_weight_kg, body_fat_percent, fitness_level, activity_level, goal, target_calories, country, diet, exclusions, is_dev, created_at, last_login';
+
 async function safeUpsert(table: string, data: any) {
   try {
     const cleaned = cleanUndefinedForSupabase(data);
@@ -755,11 +758,22 @@ class ApiService {
     // 2. Try reading from Supabase profiles if possible (only when activeId is a valid UUID)
     let userProfile: any = null;
     if (isUuid(activeId)) {
+      let profileReadErrored = false;
       try {
-        const { data } = await supabase.from('profiles').select('*').eq('id', activeId).maybeSingle();
-        userProfile = data;
-      } catch {}
-      if (!userProfile && sessionUser && (sessionUser.user_metadata?.username || sessionUser.email)) {
+        const { data, error } = await supabase
+          .from('profiles')
+          .select(PROFILES_COLUMNS)
+          .eq('id', activeId)
+          .maybeSingle();
+        if (error) {
+          profileReadErrored = true;
+        } else {
+          userProfile = data;
+        }
+      } catch {
+        profileReadErrored = true;
+      }
+      if (!profileReadErrored && !userProfile && sessionUser && (sessionUser.user_metadata?.username || sessionUser.email)) {
         const fallbackUsername = String(
           sessionUser.user_metadata?.username || sessionUser.email?.split('@')[0] || 'user'
         ).toLowerCase();
@@ -1211,32 +1225,24 @@ class ApiService {
     let emailToUse = rawInput.toLowerCase();
     let profileData: any = null;
 
-    // 1. Try Supabase profile lookup if table exists
-    try {
-      if (isEmail) {
+    // 1. If signing in with a username (not an email), resolve username -> email
+    if (!isEmail) {
+      const cleanUsername = rawInput.toLowerCase().replace(/^@/, '');
+      try {
         const { data: prof } = await supabase
           .from('profiles')
-          .select('*')
-          .eq('email', emailToUse)
-          .maybeSingle();
-        profileData = prof;
-      } else {
-        const cleanUsername = rawInput.toLowerCase().replace(/^@/, '');
-        const { data: prof } = await supabase
-          .from('profiles')
-          .select('*')
+          .select('email')
           .ilike('username', cleanUsername)
           .maybeSingle();
         if (prof?.email) {
-          profileData = prof;
           emailToUse = prof.email;
         }
+      } catch {
+        // RLS or permissions may block anon username lookup
       }
-    } catch {
-      // Supabase table profiles may not exist yet
     }
 
-    // 2. Try Supabase auth
+    // 2. Authenticate with Supabase Auth
     let authSucceeded = false;
     let authUser: any = null;
     try {
@@ -1271,11 +1277,22 @@ class ApiService {
 
     if (authSucceeded && authUser) {
       const uId = authUser.id;
-      if (!profileData && isUuid(uId)) {
+      let profileReadErrored = false;
+      if (isUuid(uId)) {
         try {
-          const { data: p } = await supabase.from('profiles').select('*').eq('id', uId).maybeSingle();
-          profileData = p;
-        } catch {}
+          const { data: p, error: pErr } = await supabase
+            .from('profiles')
+            .select(PROFILES_COLUMNS)
+            .eq('id', uId)
+            .maybeSingle();
+          if (pErr) {
+            profileReadErrored = true;
+          } else {
+            profileData = p;
+          }
+        } catch {
+          profileReadErrored = true;
+        }
       }
 
       const username = profileData?.username || authUser.user_metadata?.username || '';
@@ -1287,7 +1304,7 @@ class ApiService {
       );
 
       if (isUuid(uId)) {
-        if (!profileData) {
+        if (!profileReadErrored && !profileData) {
           const fallbackUname = (username || (authUser.email || emailToUse).split('@')[0] || 'user').toLowerCase();
           safeUpsert('profiles', {
             id: uId,
@@ -1299,7 +1316,7 @@ class ApiService {
             is_dev: isDevMeta,
             last_login: new Date().toISOString()
           }).catch(() => {});
-        } else {
+        } else if (profileData) {
           supabase
             .from('profiles')
             .update({ last_login: new Date().toISOString() })
@@ -3560,9 +3577,9 @@ class ApiService {
 
       // 1. Direct Supabase profile lookup by username or UUID id
       try {
-        const query = isUuid(clean)
-          ? supabase.from('profiles').select('*').eq('id', clean).maybeSingle()
-          : supabase.from('profiles').select('*').ilike('username', clean).maybeSingle();
+      const query = isUuid(clean)
+        ? supabase.from('profiles').select(PROFILES_COLUMNS).eq('id', clean).maybeSingle()
+        : supabase.from('profiles').select(PROFILES_COLUMNS).ilike('username', clean).maybeSingle();
         const { data: pData } = await query;
         if (pData) {
           foundUserDoc = { id: pData.id, userId: pData.id, username: pData.username, profile: pData };
@@ -3848,7 +3865,7 @@ class ApiService {
 
   async devGetUsers(): Promise<any[]> {
     try {
-      const { data, error } = await supabase.from('profiles').select('*');
+      const { data, error } = await supabase.from('profiles').select(PROFILES_COLUMNS);
       if (!error && Array.isArray(data) && data.length > 0) {
         return data;
       }
