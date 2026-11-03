@@ -42,7 +42,7 @@ import {
   Mail,
   ExternalLink
 } from 'lucide-react';
-import { supabase } from '../services/supabase.js';
+import { supabase, isStandalonePwa } from '../services/supabase.js';
 import { useApp } from '../context/AppContext.js';
 import { api } from '../services/api.js';
 import { APP_VERSION } from '../utils/i18n.js';
@@ -155,12 +155,14 @@ export const MeTab: React.FC<MeTabProps> = ({
       } catch (e) {
         console.error('api.logout error:', e);
       }
-      if (onOpenDescription) {
-        onOpenDescription();
-      }
-      if (typeof window !== 'undefined') {
-        window.history.pushState({}, '', '/');
-        window.dispatchEvent(new PopStateEvent('popstate'));
+      if (!isStandalonePwa()) {
+        if (onOpenDescription) {
+          onOpenDescription();
+        }
+        if (typeof window !== 'undefined') {
+          window.history.pushState({}, '', '/');
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }
       }
     }
   };
@@ -794,7 +796,7 @@ export const MeTab: React.FC<MeTabProps> = ({
     } finally {
       localStorage.clear();
       sessionStorage.clear();
-      window.location.href = '/';
+      await signOutUser();
     }
   };
 

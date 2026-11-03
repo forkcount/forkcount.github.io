@@ -46,6 +46,10 @@ export function isUuid(value?: string | null): boolean {
   return Boolean(value && UUID_RE.test(String(value).trim()));
 }
 
+function isStaticGithubPagesHost(): boolean {
+  return typeof window !== 'undefined' && /\.github\.io$/i.test(window.location.hostname || '');
+}
+
 const KNOWN_DIETS: Record<string, string> = {
   vegetarian: 'Vegetarian',
   vegan: 'Vegan',
@@ -811,7 +815,7 @@ class ApiService {
     }
 
     // 3. Try reading from server /api/profile if we have an active non-guest token
-    if (!isGuest && !userProfile && (!cachedUser?.profile?.name || !cachedUser?.profile?.username)) {
+    if (!isStaticGithubPagesHost() && !isGuest && !userProfile && (!cachedUser?.profile?.name || !cachedUser?.profile?.username)) {
       try {
         const resp = await fetch('/api/profile', {
           headers: { Authorization: `Bearer ${activeId}` }
@@ -1258,6 +1262,7 @@ class ApiService {
 
     const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawInput);
     let emailToUse = rawInput.toLowerCase();
+    let resolvedUsernameEmail = false;
     let profileData: any = null;
 
     // 1. If signing in with a username (not an email), resolve username -> email
@@ -1271,6 +1276,7 @@ class ApiService {
           .maybeSingle();
         if (prof?.email) {
           emailToUse = prof.email;
+          resolvedUsernameEmail = true;
         }
       } catch {
         // RLS or permissions may block anon username lookup
@@ -1280,6 +1286,7 @@ class ApiService {
     // 2. Authenticate with Supabase Auth
     let authSucceeded = false;
     let authUser: any = null;
+    let lastSupabaseAuthError: any = null;
     try {
       let { data: authData, error: authError } = await supabase.auth.signInWithPassword({
         email: emailToUse,
@@ -1297,6 +1304,7 @@ class ApiService {
         authSucceeded = true;
         authUser = authData.user;
       } else if (authError) {
+        lastSupabaseAuthError = authError;
         const msg = (authError.message || '').toLowerCase();
         const code = (authError as any).code || '';
         if (msg.includes('email not confirmed') || code === 'email_not_confirmed') {
@@ -1450,7 +1458,7 @@ class ApiService {
     }
 
     // 3. Fallback: Authenticate against local backend Express server (/api/auth/login)
-    try {
+    if (!isStaticGithubPagesHost()) try {
       const resp = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1566,7 +1574,14 @@ class ApiService {
       throw new Error('Wrong username or password.');
     }
 
-    throw new Error('username not found');
+    if (!isEmail && !resolvedUsernameEmail) {
+      throw new Error('Please sign in using your email address and password.');
+    }
+    if (lastSupabaseAuthError) {
+      throw new Error('Incorrect email or password. Please try again.');
+    }
+
+    throw new Error('Incorrect email or password.');
   }
 
   async loginWithGoogle(email: string, name: string, rememberMe = true) {
@@ -1771,7 +1786,7 @@ class ApiService {
         .from('diary_entries')
         .select('*')
         .eq('id', entryId)
-        .single();
+        .maybeSingle();
       if (!error && data && Array.isArray(data.items)) {
         this.localCache.diary[date] = data.items;
         saveLocalCache(this.localCache);
@@ -1782,7 +1797,7 @@ class ApiService {
     }
 
     // Try server /api/diary?date=${date} if logged in
-    if (this.token && !this.token.startsWith('guest_')) {
+    if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       try {
         const resp = await fetch(`/api/diary?date=${encodeURIComponent(date)}`, {
           headers: { Authorization: `Bearer ${this.token}` }
@@ -1821,7 +1836,7 @@ class ApiService {
     } catch {}
 
     // Try server /api/diary/all
-    if (this.token && !this.token.startsWith('guest_')) {
+    if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       try {
         const resp = await fetch('/api/diary/all', {
           headers: { Authorization: `Bearer ${this.token}` }
@@ -2158,7 +2173,7 @@ class ApiService {
         .from('water_entries')
         .select('*')
         .eq('id', entryId)
-        .single();
+        .maybeSingle();
       if (!error && data) {
         const rawVal = data.glasses ?? 0;
         const glasses = Number(rawVal > 30 ? Math.round(rawVal / 250) : rawVal) || 0;
@@ -2207,7 +2222,7 @@ class ApiService {
         .from('exercise_entries')
         .select('*')
         .eq('id', entryId)
-        .single();
+        .maybeSingle();
       if (!error && data && Array.isArray(data.items)) {
         this.localCache.exercise[date] = data.items;
         saveLocalCache(this.localCache);
@@ -2310,7 +2325,7 @@ class ApiService {
     } catch {}
 
     // Try server /api/weight
-    if (this.token && !this.token.startsWith('guest_')) {
+    if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       try {
         const resp = await fetch('/api/weight', {
           headers: { Authorization: `Bearer ${this.token}` }
@@ -2760,7 +2775,7 @@ class ApiService {
         .from('plans')
         .select('*')
         .eq('user_id', userId)
-        .single();
+        .maybeSingle();
       if (!error && data?.plan) {
         const plan = data.plan as WeekPlan;
         if (!isLegacyNonMealDbPlan(plan)) {
@@ -2771,7 +2786,7 @@ class ApiService {
       }
     } catch {}
 
-    if (this.token && !this.token.startsWith('guest_')) {
+    if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       try {
         const resp = await fetch('/api/plan', {
           headers: { Authorization: `Bearer ${this.token}` }

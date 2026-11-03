@@ -36,6 +36,7 @@ import { PrivacyPolicyPage } from './components/PrivacyPolicyPage.js';
 import { TermsOfServicePage } from './components/TermsOfServicePage.js';
 import { ShareWeekPage } from './components/ShareWeekPage.js';
 import { api } from './services/api.js';
+import { isStandalonePwa } from './services/supabase.js';
 import { trackPageview } from './utils/analytics.js';
 import { getSafeRedirectUrl } from './utils/validation.js';
 
@@ -90,9 +91,10 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
   autoOpenAuth = false,
   onAutoOpenAuthHandled
 }) => {
-  const [currentTab, setCurrentTab] = useState<TabType>(initialTab);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const {
+    activeTab: currentTab,
+    setActiveTab: setCurrentTab,
     isAddFoodOpen,
     openAddFood,
     closeAddFood,
@@ -119,7 +121,7 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
 
   useEffect(() => {
     setCurrentTab(initialTab);
-  }, [initialTab]);
+  }, [initialTab, setCurrentTab]);
 
   useEffect(() => {
     trackPageview(`/dashboard/${currentTab}`);
@@ -368,8 +370,9 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
       <AuthModal
         onAuthComplete={() => {
           setCurrentTab('diary');
-          window.history.pushState({}, '', '/dashboard');
-          window.dispatchEvent(new PopStateEvent('popstate'));
+          if (!isStandalonePwa() && typeof window !== 'undefined' && window.location.pathname !== '/dashboard') {
+            window.history.replaceState({}, '', '/dashboard');
+          }
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
       />
@@ -437,6 +440,15 @@ function hasStoredNonGuestToken(): boolean {
     if (localStorage.getItem('forkcount_dev_device') !== null || localStorage.getItem('calory_dev_device') !== null) {
       return true;
     }
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('sb-') && key.endsWith('-auth-token')) {
+        const val = localStorage.getItem(key);
+        if (val && val !== 'null' && val.includes('access_token')) {
+          return true;
+        }
+      }
+    }
     const token =
       localStorage.getItem('forkcount_session_token') ||
       localStorage.getItem('caloriq_session_token') ||
@@ -456,6 +468,20 @@ function hasStoredNonGuestToken(): boolean {
 function resolveViewFromLocation(): ViewType {
   const path = window.location.pathname;
   const params = new URLSearchParams(window.location.search);
+  const isStandalone =
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (window.navigator as any).standalone === true;
+
+  // In standalone PWA mode, never redirect to /login or /dashboard URLs
+  if (isStandalone) {
+    if (path === '/share' || path.startsWith('/share/')) return 'share';
+    if (path === '/privacy' || path === '/cookies') return 'privacy';
+    if (path === '/terms') return 'terms';
+    if (path === '/faq') return 'faq';
+    if (path === '/contact') return 'contact';
+    if (path === '/press') return 'press';
+    return 'app';
+  }
 
   // Validate redirect query parameter against open redirect vulnerabilities
   const redirectParam =
@@ -511,9 +537,16 @@ function resolveViewFromLocation(): ViewType {
 
 export default function App() {
   const [activeView, setActiveView] = useState<ViewType>(() => resolveViewFromLocation());
-  const [pathname, setPathname] = useState(window.location.pathname);
+  const [, setPathname] = useState(window.location.pathname);
   const [initialTab, setInitialTab] = useState<TabType>('diary');
   const [autoOpenAuth, setAutoOpenAuth] = useState(() => {
+    const isStandalone =
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(display-mode: standalone)').matches ||
+        (window.navigator as any).standalone === true);
+    if (isStandalone) {
+      return !hasStoredNonGuestToken();
+    }
     const params = new URLSearchParams(window.location.search);
     return Boolean(params.get('resetToken'));
   });
@@ -533,16 +566,33 @@ export default function App() {
   const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
 
   // #83 Maintenance mode check
-  const [maintenanceInfo, setMaintenanceInfo] = useState<{ active: boolean; message: string } | null>(null);
+  const [maintenanceInfo] = useState<{ active: boolean; message: string } | null>(null);
 
   // Session management state
   const [devSessionKey, setDevSessionKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as any).standalone === true;
     const hadTokenSynchronously = hasStoredNonGuestToken();
+
     api.verifyStoredSessionOnLoad().then((res) => {
       if (cancelled) return;
+      if (isStandalone) {
+        // Standalone PWA: stay on current URL without redirecting to /login or /dashboard
+        setActiveView('app');
+        if (res.hasValidToken) {
+          setAutoOpenAuth(false);
+          setInitialTab('diary');
+        } else {
+          // No session in standalone mode -> show login screen directly
+          setAutoOpenAuth(true);
+        }
+        return;
+      }
+
       if (res.hasValidToken) {
         setAutoOpenAuth(false);
         if (!hadTokenSynchronously) {
@@ -562,8 +612,18 @@ export default function App() {
         }
       }
     }).catch(() => {});
+
+    const handleDevUnlocked = () => {
+      setAutoOpenAuth(false);
+      setInitialTab('diary');
+      setActiveView('app');
+      setDevSessionKey((k) => k + 1);
+    };
+    window.addEventListener('forkcount-dev-unlocked', handleDevUnlocked);
+
     return () => {
       cancelled = true;
+      window.removeEventListener('forkcount-dev-unlocked', handleDevUnlocked);
     };
   }, []);
 
@@ -699,8 +759,10 @@ export default function App() {
 
   const navigateTo = (view: ViewType, path: string) => {
     setActiveView(view);
-    setPathname(path);
-    window.history.pushState({}, '', path);
+    if (!isStandalonePwa()) {
+      setPathname(path);
+      window.history.pushState({}, '', path);
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -725,11 +787,21 @@ export default function App() {
     }
 
     setActiveView('app');
-    setPathname('/dashboard');
-    window.history.pushState({}, '', '/dashboard');
+    if (!isStandalonePwa()) {
+      setPathname('/dashboard');
+      window.history.pushState({}, '', '/dashboard');
+    }
   };
 
-  const handleOpenDescription = () => navigateTo('landing', '/');
+  const handleOpenDescription = () => {
+    if (isStandalonePwa()) {
+      setActiveView('app');
+      setInitialTab('diary');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    navigateTo('landing', '/');
+  };
   const handleOpenPrivacy = () => navigateTo('privacy', '/privacy');
   const handleOpenTerms = () => navigateTo('terms', '/terms');
   const handleOpenCookies = () => navigateTo('privacy', '/privacy');
@@ -852,7 +924,7 @@ export default function App() {
       )}
 
       {activeView === 'app' && (
-        <AppProvider key={devSessionKey}>
+        <AppProvider key={devSessionKey} initialTab={initialTab}>
           <MainAppContent
             onOpenDescription={handleOpenDescription}
             onOpenPrivacy={handleOpenPrivacy}

@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'forkcount-shell-v2.5.0';
+const CACHE_VERSION = 'forkcount-shell-v2.7.0';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -83,6 +83,10 @@ self.addEventListener('fetch', (event) => {
           if (res && res.status === 200) {
             const copy = res.clone();
             caches.open(CACHE_VERSION).then((cache) => cache.put(event.request, copy));
+            return res;
+          }
+          if (res && res.status === 404) {
+            return caches.match('./index.html').then((r) => r || caches.match('/index.html') || caches.match('/') || res);
           }
           return res;
         })

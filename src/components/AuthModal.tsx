@@ -39,7 +39,7 @@ import {
 } from '../utils/validation.js';
 import type { UserProfile } from '../types/index.js';
 
-import { supabase } from '../services/supabase.js';
+import { supabase, isStandalonePwa } from '../services/supabase.js';
 
 const GoogleIcon: React.FC<{ className?: string }> = ({ className = 'size-4' }) => (
   <svg className={className} viewBox="0 0 24 24" fill="none">
@@ -85,15 +85,19 @@ type AuthFlowStage =
 export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
   const {
     userId,
+    isGuest,
     isAuthModalOpen,
     authModalMode,
     closeAuthModal,
+    signIn,
     onAuthSuccess,
     profile,
     updateUserProfile,
     addWeightLog,
+    setActiveTab,
     signOutUser
   } = useApp();
+  const isStandalone = isStandalonePwa();
 
   const handleCloseModal = async () => {
     // 1. Cancel in-progress signup (do not leave partial account in database or localStorage)
@@ -155,11 +159,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
     setResendSuccess(false);
     setFlowStage('credentials');
 
-    // 3. Close the modal
+    // 3. In standalone mode with no session, return to login credentials screen without URL redirects
+    if (isStandalone && (isGuest || isIncompleteSignup)) {
+      setMode('login');
+      setFlowStage('credentials');
+      return;
+    }
+
     closeAuthModal();
 
-    // 4. Redirect to "/" (landing page), not /dashboard or /diary
-    if (typeof window !== 'undefined') {
+    // 4. Only return to "/" landing page in regular browser mode
+    if (!isStandalone && typeof window !== 'undefined') {
       window.history.pushState({}, '', '/');
       window.dispatchEvent(new PopStateEvent('popstate'));
     }
@@ -221,8 +231,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
       if (authModalMode) {
         setMode(authModalMode);
       }
-      // If user is already logged in but has an incomplete profile, open directly to step1
-      if (userId && !userId.startsWith('guest_') && !profile?.isDev && !hasCompleteProfileStats(profile)) {
+      // Only resume onboarding automatically if opening in signup mode for a newly created incomplete account
+      if (
+        authModalMode === 'signup' &&
+        userId &&
+        !userId.startsWith('guest_') &&
+        !profile?.isDev &&
+        !hasCompleteProfileStats(profile)
+      ) {
         setFlowStage('step1_basic');
       } else {
         setFlowStage('credentials');
@@ -367,22 +383,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
         const signupRes = await api.signup(cleanUsername, cleanEmail, password, rememberMe, confirmPassword, honeypot);
         trackEvent('signup');
         if (!signupRes.needsEmailVerification && signupRes.session) {
-          await onAuthSuccess();
+          await onAuthSuccess({ keepModalOpen: true });
           setFlowStage('step1_basic');
         } else {
           setFlowStage('check_email');
         }
       } else {
-        await api.login(username.trim(), effectivePassword, rememberMe);
-        await onAuthSuccess();
-        const freshProfile = await api.getProfile();
-        if (freshProfile.profile?.isDev || hasCompleteProfileStats(freshProfile.profile)) {
-          closeAuthModal();
-          if (onAuthComplete) onAuthComplete();
-        } else {
-          // Incomplete profile -> guide through onboarding
-          setFlowStage('step1_basic');
-        }
+        await signIn(username.trim(), effectivePassword, rememberMe);
+        setActiveTab('diary');
+        closeAuthModal();
+        if (onAuthComplete) onAuthComplete();
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Authentication failed. Please try again.');
@@ -394,9 +404,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
   const handleGoogleOAuth = async () => {
     setErrorMsg('');
     try {
+      const redirectTarget = isStandalone ? `${window.location.origin}/` : `${window.location.origin}/dashboard`;
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
-        options: { redirectTo: window.location.origin + '/dashboard' }
+        options: { redirectTo: redirectTarget }
       });
       if (error) throw error;
     } catch (err: any) {
@@ -407,9 +418,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
   const handleFacebookOAuth = async () => {
     setErrorMsg('');
     try {
+      const redirectTarget = isStandalone ? `${window.location.origin}/` : `${window.location.origin}/dashboard`;
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'facebook',
-        options: { redirectTo: window.location.origin + '/dashboard' }
+        options: { redirectTo: redirectTarget }
       });
       if (error) throw error;
     } catch (err: any) {
@@ -525,12 +537,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
 
       trackEvent('onboarding_completed' as any);
 
-      // 3. Navigate to dashboard
+      // 3. Show Diary directly via React state (no URL redirects)
+      setActiveTab('diary');
       closeAuthModal();
-      if (typeof window !== 'undefined') {
-        window.history.pushState({}, '', '/dashboard');
-        window.dispatchEvent(new PopStateEvent('popstate'));
-      }
       if (onAuthComplete) onAuthComplete();
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to save profile. Please try again.');
@@ -545,7 +554,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
     <div
       role="dialog"
       aria-modal="true"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-4 backdrop-blur-sm animate-fadeIn h-[100dvh] max-h-[100dvh] overflow-hidden"
+      className={`fixed inset-0 z-50 flex items-center justify-center ${
+        isStandalone && isGuest ? 'bg-zinc-950' : 'bg-black/80 backdrop-blur-sm'
+      } p-3 sm:p-4 animate-fadeIn h-[100dvh] max-h-[100dvh] overflow-hidden`}
     >
       <div className="relative w-full max-w-lg max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)] rounded-3xl border border-zinc-800 bg-zinc-900/95 p-5 sm:p-7 shadow-2xl flex flex-col my-auto overflow-hidden">
         {/* Header */}
@@ -586,13 +597,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
               </p>
             )}
           </div>
-          <button
-            onClick={handleCloseModal}
-            className="rounded-xl p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 transition-colors"
-            aria-label="Close"
-          >
-            <X className="size-5" />
-          </button>
+          {!(isStandalone && isGuest && flowStage === 'credentials' && mode === 'login') && (
+            <button
+              onClick={handleCloseModal}
+              className="rounded-xl p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 transition-colors"
+              aria-label="Close"
+            >
+              <X className="size-5" />
+            </button>
+          )}
         </div>
 
         {/* Progress Bar for Steps */}
@@ -636,14 +649,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
 
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  {mode === 'signup' ? 'Username' : 'Username or Email'}
+                  {mode === 'signup' ? 'Username' : 'Email or Username'}
                 </label>
                 <div className="relative">
                   <User className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-zinc-500" />
                   <input
                     type="text"
                     required
-                    placeholder={mode === 'signup' ? 'e.g. alex_fitness' : 'e.g. alex_fitness or you@example.com'}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    autoComplete="username"
+                    placeholder={mode === 'signup' ? 'e.g. alex_fitness' : 'you@example.com'}
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     className="w-full rounded-xl border border-zinc-700 bg-zinc-800/80 py-2.5 pl-10 pr-3.5 text-sm text-zinc-100 placeholder-zinc-500 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
@@ -658,6 +675,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
                   <input
                     type={showPassword ? 'text' : 'password'}
                     required
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
                     placeholder="At least 6 characters"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}

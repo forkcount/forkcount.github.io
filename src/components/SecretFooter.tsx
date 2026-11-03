@@ -58,11 +58,11 @@ export const SecretFooter: React.FC<SecretFooterProps> = ({ className = 'pt-2 te
       sessionStorage.removeItem('forkcount_is_first_session');
       sessionStorage.removeItem('caloriq_is_first_session');
 
-      // 2. Reload to /dashboard signed in as @housefly
-      window.location.href = '/dashboard';
+      // 2. Update React state directly without full-page redirect
+      window.dispatchEvent(new CustomEvent('forkcount-dev-unlocked'));
     } catch (err) {
       console.error('Dev unlock failed:', err);
-      window.location.href = '/dashboard';
+      window.dispatchEvent(new CustomEvent('forkcount-dev-unlocked'));
     }
   };
 

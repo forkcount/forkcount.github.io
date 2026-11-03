@@ -12,7 +12,7 @@ import type {
   NonScaleVictory,
   PantryItem
 } from '../types/index.js';
-import { supabase } from '../services/supabase.js';
+import { supabase, isStandalonePwa } from '../services/supabase.js';
 import { api, getEmptyClientProfile } from '../services/api.js';
 import {
   calculateDailyCalorieTarget,
@@ -127,8 +127,11 @@ interface AppContextType {
   deleteVictoryItem: (id: string) => Promise<void>;
   addPantryEntry: (entry: Omit<PantryItem, 'id' | 'userId' | 'createdAt'>) => Promise<void>;
   deletePantryEntry: (id: string) => Promise<void>;
+  activeTab: 'diary' | 'fitness' | 'community' | 'plan' | 'reports' | 'me';
+  setActiveTab: (tab: 'diary' | 'fitness' | 'community' | 'plan' | 'reports' | 'me') => void;
   refreshDayData: () => Promise<void>;
-  onAuthSuccess: () => Promise<void>;
+  signIn: (identifier: string, password: string, rememberMe?: boolean) => Promise<UserProfile | undefined>;
+  onAuthSuccess: (options?: { keepModalOpen?: boolean }) => Promise<UserProfile | undefined>;
   signOutUser: () => Promise<void>;
 }
 
@@ -171,7 +174,10 @@ const defaultStats: UserStats = {
 
 const AppContext = createContext<AppContextType | null>(null);
 
-export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+export const AppProvider: React.FC<{
+  children: React.ReactNode;
+  initialTab?: 'diary' | 'fitness' | 'community' | 'plan' | 'reports' | 'me';
+}> = ({ children, initialTab = 'diary' }) => {
   const getTodayStr = () => formatLocalDate();
 
   const hasDevDeviceOnInit =
@@ -182,6 +188,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isGuest, setIsGuest] = useState<boolean>(() => (hasDevDeviceOnInit ? false : true));
   const [isDev, setIsDev] = useState<boolean>(() => (hasDevDeviceOnInit ? true : false));
   const [activeDate, setActiveDateState] = useState<string>(getTodayStr());
+  const [activeTab, setActiveTab] = useState<'diary' | 'fitness' | 'community' | 'plan' | 'reports' | 'me'>(initialTab);
 
   // Guest 24-hour clock & 1-call AI limit
   const [guestStartedAt, setGuestStartedAt] = useState<number>(() => {
@@ -667,6 +674,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (session.profile) setProfile(session.profile);
         if (session.stats) setStats(session.stats);
 
+        if (isStandalonePwa()) {
+          if (session.isGuest) {
+            setAuthModalMode('login');
+            setIsAuthModalOpen(true);
+          } else {
+            setIsAuthModalOpen(false);
+            setActiveTab('diary');
+          }
+        }
+
         await Promise.all([
           loadDayData(activeDate),
           loadGeneralData()
@@ -679,6 +696,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch (err) {
         console.error('Failed to init session:', err);
         setIsGuest(true);
+        if (isStandalonePwa()) {
+          setAuthModalMode('login');
+          setIsAuthModalOpen(true);
+        }
       } finally {
         setIsLoading(false);
       }
@@ -1105,7 +1126,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await refreshDayData();
   };
 
-  const onAuthSuccess = async () => {
+  const onAuthSuccess = async (options?: { keepModalOpen?: boolean }): Promise<UserProfile | undefined> => {
     const session = await api.initSession();
     setUserId(session.userId);
     setUserEmail(session.username || session.email);
@@ -1121,7 +1142,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
     }
     if (session.stats) setStats(session.stats);
-    await refreshDayData();
+    setActiveTab('diary');
+    if (!options?.keepModalOpen) {
+      setIsAuthModalOpen(false);
+    }
+    void refreshDayData();
+    return session.profile;
+  };
+
+  const signIn = async (
+    identifier: string,
+    password: string,
+    rememberMe = true
+  ): Promise<UserProfile | undefined> => {
+    await api.login(identifier, password, rememberMe);
+    // Update React state directly to show the Diary component without any window.location redirect
+    return onAuthSuccess({ keepModalOpen: false });
   };
 
   const resetGuestSession = async () => {
@@ -1175,8 +1211,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setVictories([]);
       setPantryItems([]);
       setUndoToast(null);
+      setActiveTab('diary');
 
-      if (typeof window !== 'undefined') {
+      if (isStandalonePwa()) {
+        setAuthModalMode('login');
+        setIsAuthModalOpen(true);
+      } else if (typeof window !== 'undefined') {
         window.history.pushState({}, '', '/');
         window.dispatchEvent(new PopStateEvent('popstate'));
       }
@@ -1275,7 +1315,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteVictoryItem,
         addPantryEntry,
         deletePantryEntry,
+        activeTab,
+        setActiveTab,
         refreshDayData,
+        signIn,
         onAuthSuccess,
         signOutUser
       }}
