@@ -4,18 +4,21 @@ import path from 'path';
 import { defineConfig } from 'vite';
 
 export default defineConfig(() => {
+  const rootDir = import.meta.dirname;
+  const hmrDisabled = process.env.DISABLE_HMR === 'true';
   return {
     base: '/',
     plugins: [react(), tailwindcss()],
     resolve: {
       dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
       alias: {
-        '@': path.resolve(__dirname, '.'),
-        react: path.resolve(__dirname, 'node_modules/react'),
-        'react-dom': path.resolve(__dirname, 'node_modules/react-dom'),
+        '@': path.resolve(rootDir, '.'),
+        react: path.resolve(rootDir, 'node_modules/react'),
+        'react-dom': path.resolve(rootDir, 'node_modules/react-dom'),
       },
     },
     optimizeDeps: {
+      entries: ['index.html'],
       include: [
         'react',
         'react-dom',
@@ -48,7 +51,18 @@ export default defineConfig(() => {
       },
     },
     server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
+      hmr: !hmrDisabled,
+      ws: hmrDisabled ? false : undefined,
+      watch: {
+        ignored: [
+          '**/docs/**',
+          '**/dist/**',
+          '**/data/**',
+          '**/supabase/**',
+          '**/scripts/**',
+          '**/.aistudio/**',
+        ],
+      },
     },
   };
 });

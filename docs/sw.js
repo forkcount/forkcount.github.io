@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'forkcount-shell-v2.7.0';
+const CACHE_VERSION = 'forkcount-shell-v2.7.2';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -14,7 +14,27 @@ const APP_SHELL_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_VERSION).then((cache) => cache.addAll(APP_SHELL_ASSETS)).catch(() => {})
+    caches
+      .open(CACHE_VERSION)
+      .then(async (cache) => {
+        for (const asset of APP_SHELL_ASSETS) {
+          try {
+            const resp = await fetch(asset, { cache: 'no-cache' });
+            if (!resp || resp.status !== 200) continue;
+            const ct = resp.headers.get('content-type') || '';
+            if (ct.includes('text/html')) {
+              const txt = await resp.clone().text();
+              if (!txt.includes('id="root"') || txt.includes('__aistudio_warmup_failed')) {
+                continue;
+              }
+            }
+            await cache.put(asset, resp);
+          } catch {
+            // ignore individual asset fetch errors during install
+          }
+        }
+      })
+      .catch(() => {})
   );
   self.skipWaiting();
 });
@@ -59,11 +79,13 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Never intercept or cache Vite dev server modules, node_modules pre-bundles, or HMR scripts
+  // Never intercept Vite dev server modules, node_modules pre-bundles, HMR scripts, or preview bridge scripts
   if (
     url.pathname.startsWith('/src/') ||
     url.pathname.startsWith('/node_modules/') ||
     url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/_aistudio') ||
+    url.pathname.startsWith('/__aistudio') ||
     url.searchParams.has('v') ||
     url.searchParams.has('t')
   ) {
@@ -81,8 +103,16 @@ self.addEventListener('fetch', (event) => {
       fetch(event.request)
         .then((res) => {
           if (res && res.status === 200) {
-            const copy = res.clone();
-            caches.open(CACHE_VERSION).then((cache) => cache.put(event.request, copy));
+            const textCheck = res.clone();
+            const cacheClone = res.clone();
+            textCheck
+              .text()
+              .then((html) => {
+                if (html.includes('id="root"') && !html.includes('__aistudio_warmup_failed')) {
+                  caches.open(CACHE_VERSION).then((cache) => cache.put(event.request, cacheClone));
+                }
+              })
+              .catch(() => {});
             return res;
           }
           if (res && res.status === 404) {

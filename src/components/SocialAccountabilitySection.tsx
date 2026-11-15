@@ -28,7 +28,8 @@ export const SocialAccountabilitySection: React.FC = () => {
     allExercises,
     waterGlasses,
     macroTarget,
-    triggerUndoableDelete
+    triggerUndoableDelete,
+    showErrorToast
   } = useApp();
 
   const [friends, setFriends] = useState<FriendRecord[]>([]);
@@ -46,6 +47,10 @@ export const SocialAccountabilitySection: React.FC = () => {
   const [selectedRecipeId, setSelectedRecipeId] = useState('');
   const [recipeRecipient, setRecipeRecipient] = useState('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [isAddingFriend, setIsAddingFriend] = useState(false);
+  const [settingPartnerUsername, setSettingPartnerUsername] = useState<string | null>(null);
+  const [isSharingRecipe, setIsSharingRecipe] = useState(false);
+  const [isTogglingWaterChallenge, setIsTogglingWaterChallenge] = useState(false);
 
   useEffect(() => {
     loadSocialData();
@@ -68,8 +73,9 @@ export const SocialAccountabilitySection: React.FC = () => {
       if (loadedRecipes.length > 0 && !selectedRecipeId) {
         setSelectedRecipeId(loadedRecipes[0].id);
       }
-    } catch {
-      // ignore
+    } catch (err: any) {
+      console.error('Failed to load social data:', err);
+      showErrorToast(err?.message || 'Failed to load friends and shared recipes.');
     }
   };
 
@@ -153,32 +159,49 @@ export const SocialAccountabilitySection: React.FC = () => {
   // #44 & #47 Add friend by username / set accountability partner
   const handleAddFriend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!friendUsername.trim()) return;
+    if (!friendUsername.trim() || isAddingFriend) return;
     const clean = friendUsername.trim().replace(/^@/, '');
-    const added = await api.addFriend(clean, isPartnerInvite);
-    if (isPartnerInvite) {
-      await updateUserProfile({ accountabilityPartner: clean });
-      setFriends(prev => [...prev.map(f => ({ ...f, isPartner: false })), added]);
-    } else {
-      setFriends(prev => [...prev, added]);
+    setIsAddingFriend(true);
+    try {
+      const added = await api.addFriend(clean, isPartnerInvite);
+      if (isPartnerInvite) {
+        await updateUserProfile({ accountabilityPartner: clean });
+        setFriends(prev => [...prev.map(f => ({ ...f, isPartner: false })), added]);
+      } else {
+        setFriends(prev => [...prev, added]);
+      }
+      setFriendUsername('');
+      setIsPartnerInvite(false);
+      setStatusMsg(`Added @${clean} (streak-only view)`);
+      setTimeout(() => setStatusMsg(null), 2500);
+    } catch (err: any) {
+      console.error('Failed to add friend:', err);
+      showErrorToast(err?.message || `Could not add @${clean}.`);
+    } finally {
+      setIsAddingFriend(false);
     }
-    setFriendUsername('');
-    setIsPartnerInvite(false);
-    setStatusMsg(`Added @${clean} (streak-only view)`);
-    setTimeout(() => setStatusMsg(null), 2500);
   };
 
   const handleSetPartner = async (username: string) => {
-    await updateUserProfile({ accountabilityPartner: username });
-    setFriends(prev => prev.map(f => ({ ...f, isPartner: f.username === username })));
-    setStatusMsg(`@${username} set as your accountability partner`);
-    setTimeout(() => setStatusMsg(null), 2500);
+    if (settingPartnerUsername) return;
+    setSettingPartnerUsername(username);
+    try {
+      await updateUserProfile({ accountabilityPartner: username });
+      setFriends(prev => prev.map(f => ({ ...f, isPartner: f.username === username })));
+      setStatusMsg(`@${username} set as your accountability partner`);
+      setTimeout(() => setStatusMsg(null), 2500);
+    } catch (err: any) {
+      console.error('Failed to set accountability partner:', err);
+      showErrorToast(err?.message || 'Failed to set accountability partner.');
+    } finally {
+      setSettingPartnerUsername(null);
+    }
   };
 
   // #46 Share a recipe to another ForkCount user
   const handleShareRecipe = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!recipeRecipient.trim() || savedRecipes.length === 0) return;
+    if (!recipeRecipient.trim() || savedRecipes.length === 0 || isSharingRecipe) return;
     const chosen = savedRecipes.find(r => r.id === selectedRecipeId) || savedRecipes[0];
     if (!chosen) return;
     const payload = {
@@ -190,11 +213,19 @@ export const SocialAccountabilitySection: React.FC = () => {
       fat: chosen.totalFat
     };
 
-    const rec = await api.shareRecipe(payload);
-    setSharedRecipes(prev => [rec, ...prev]);
-    setRecipeRecipient('');
-    setStatusMsg(`Sent "${payload.recipeName}" to @${payload.toUsername}`);
-    setTimeout(() => setStatusMsg(null), 2500);
+    setIsSharingRecipe(true);
+    try {
+      const rec = await api.shareRecipe(payload);
+      setSharedRecipes(prev => [rec, ...prev]);
+      setRecipeRecipient('');
+      setStatusMsg(`Sent "${payload.recipeName}" to @${payload.toUsername}`);
+      setTimeout(() => setStatusMsg(null), 2500);
+    } catch (err: any) {
+      console.error('Failed to share recipe:', err);
+      showErrorToast(err?.message || 'Failed to share recipe.');
+    } finally {
+      setIsSharingRecipe(false);
+    }
   };
 
   const partnerFriend = friends.find(
@@ -284,10 +315,11 @@ export const SocialAccountabilitySection: React.FC = () => {
             />
             <button
               type="submit"
-              className="px-3 py-2 bg-teal-500 hover:bg-teal-400 text-zinc-950 font-semibold rounded-xl text-xs flex items-center gap-1 shrink-0"
+              disabled={isAddingFriend || !friendUsername.trim()}
+              className="px-3 py-2 bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-zinc-950 font-semibold rounded-xl text-xs flex items-center gap-1 shrink-0"
             >
               <UserPlus className="w-3.5 h-3.5" />
-              Add
+              {isAddingFriend ? 'Adding...' : 'Add'}
             </button>
           </div>
           <label className="flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer">
@@ -345,10 +377,11 @@ export const SocialAccountabilitySection: React.FC = () => {
                     {profile.accountabilityPartner !== f.username && (
                       <button
                         type="button"
+                        disabled={settingPartnerUsername !== null}
                         onClick={() => handleSetPartner(f.username)}
-                        className="text-[10px] text-zinc-500 hover:text-teal-300"
+                        className="text-[10px] text-zinc-500 hover:text-teal-300 disabled:opacity-50"
                       >
-                        Set Partner
+                        {settingPartnerUsername === f.username ? 'Saving...' : 'Set Partner'}
                       </button>
                     )}
                     <button
@@ -382,14 +415,25 @@ export const SocialAccountabilitySection: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => updateUserProfile({ waterChallengeJoined: !profile.waterChallengeJoined })}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+              disabled={isTogglingWaterChallenge}
+              onClick={async () => {
+                setIsTogglingWaterChallenge(true);
+                try {
+                  await updateUserProfile({ waterChallengeJoined: !profile.waterChallengeJoined });
+                } catch (err: any) {
+                  console.error('Failed to update water challenge:', err);
+                  showErrorToast(err?.message || 'Could not update water challenge.');
+                } finally {
+                  setIsTogglingWaterChallenge(false);
+                }
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors disabled:opacity-50 ${
                 profile.waterChallengeJoined
                   ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
                   : 'bg-zinc-900 border-zinc-800 text-zinc-400'
               }`}
             >
-              {profile.waterChallengeJoined ? 'Joined' : 'Join Challenge'}
+              {isTogglingWaterChallenge ? 'Saving...' : (profile.waterChallengeJoined ? 'Joined' : 'Join Challenge')}
             </button>
           </div>
 
@@ -437,10 +481,11 @@ export const SocialAccountabilitySection: React.FC = () => {
               />
               <button
                 type="submit"
-                className="px-3 py-1.5 bg-teal-500 hover:bg-teal-400 text-zinc-950 font-semibold rounded-xl text-xs flex items-center gap-1 shrink-0"
+                disabled={isSharingRecipe || !recipeRecipient.trim()}
+                className="px-3 py-1.5 bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-zinc-950 font-semibold rounded-xl text-xs flex items-center gap-1 shrink-0"
               >
                 <Send className="w-3 h-3" />
-                Send
+                {isSharingRecipe ? 'Sending...' : 'Send'}
               </button>
             </form>
           )}

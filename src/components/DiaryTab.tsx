@@ -93,6 +93,7 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
     lastSelectedMeal,
     isGuest,
     openGuestLock,
+    showErrorToast,
     weights
   } = useApp();
 
@@ -119,6 +120,15 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
   } | null>(null);
 
   const [copyStatus, setCopyStatus] = useState<string | null>(null);
+  const [isCopyingYesterday, setIsCopyingYesterday] = useState(false);
+  const [quickLoggingName, setQuickLoggingName] = useState<string | null>(null);
+  const [isLoggingUsualMeal, setIsLoggingUsualMeal] = useState<MealType | null>(null);
+  const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
+  const [savingLeftoverId, setSavingLeftoverId] = useState<string | null>(null);
+  const [isSavingPantry, setIsSavingPantry] = useState(false);
+  const [loggingKitchenIdx, setLoggingKitchenIdx] = useState<number | null>(null);
+  const [isSavingReflection, setIsSavingReflection] = useState(false);
+  const [isSavingCraving, setIsSavingCraving] = useState(false);
 
   // #3 Hormone safety warning: Deficit greater than 500 kcal for 14+ consecutive days
   const consecutiveDeficitDays = useMemo(() => {
@@ -209,13 +219,16 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
 
   useEffect(() => {
     setJournalDraft(todayHabit?.journalAnswer || '');
-    // Ensure we have fresh profile data on mount
-    api.getProfile().then(({ profile }) => {
-        // This is a bit of a hack, but it forces a sync with the global state
-        // If the context is working correctly, this shouldn't be needed, 
-        // but it addresses the user's issue.
-        console.log('DiaryTab re-fetched profile:', profile.targetCalories);
-    });
+    api
+      .getProfile()
+      .then(({ profile: latestProfile }) => {
+        if (latestProfile?.targetCalories) {
+          // keep profile warm without crashing if offline
+        }
+      })
+      .catch((err) => {
+        console.error('DiaryTab failed to refresh profile:', err);
+      });
   }, [activeDate, todayHabit?.journalAnswer]);
 
   // #39 Craving log inputs & AI pattern
@@ -244,7 +257,9 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
           localStorage.setItem(cacheKey, res.pattern);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Failed to analyze craving pattern:', err);
+      });
     return () => {
       cancelled = true;
     };
@@ -294,6 +309,11 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
       setShowExerciseBox(false);
       setCopyStatus(`Saved exercise (+${decipheredExercise.totalCaloriesBurned} kcal burned)`);
       setTimeout(() => setCopyStatus(null), 3000);
+    } catch (err: any) {
+      console.error('Failed to save inline exercise:', err);
+      const msg = err?.message || 'Could not save exercise.';
+      setInlineExerciseError(msg);
+      showErrorToast(msg);
     } finally {
       setIsSavingExercise(false);
     }
@@ -421,7 +441,8 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
           setCoachSuggestion(res.suggestion);
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        console.error('Failed to fetch coach suggestion:', err);
         setCoachSuggestion('Keep logging. Patterns will appear after about a week.');
       });
   }, [isLoading, userId, todayStr, coachSevenDaySummaries, macroTarget.calories, macroTarget.proteinGrams]);
@@ -679,6 +700,8 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
       openGuestLock();
       return;
     }
+    if (isCopyingYesterday) return;
+    setIsCopyingYesterday(true);
     try {
       const count = await copyYesterdayMeals(mealType);
       if (count > 0) {
@@ -691,9 +714,13 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
         setCopyStatus(mealType ? `No ${mealType} logged yesterday` : 'No meals recorded yesterday');
       }
       setTimeout(() => setCopyStatus(null), 3000);
-    } catch {
+    } catch (err: any) {
+      console.error('Failed to copy yesterday meals:', err);
       setCopyStatus('Could not copy yesterday');
       setTimeout(() => setCopyStatus(null), 3000);
+      showErrorToast(err?.message || 'Could not copy yesterday meals.');
+    } finally {
+      setIsCopyingYesterday(false);
     }
   };
 
@@ -713,6 +740,7 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
     food: { name: string; calories: number; carbs: number; fat: number; protein: number; serving: string },
     forceDuplicate = false
   ) => {
+    if (quickLoggingName) return;
     if (!forceDuplicate) {
       const dup = findRecentDuplicateFood(diaryItems, food.name, food.calories);
       if (dup) {
@@ -721,59 +749,81 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
       }
     }
     setPendingQuickDuplicate(null);
-    await addFoodItem({
-      date: activeDate,
-      mealType,
-      name: food.name,
-      calories: food.calories,
-      carbs: food.carbs,
-      fat: food.fat,
-      protein: food.protein,
-      serving: food.serving,
-      source: 'saved'
-    });
-    setCopyStatus(`Quick-logged ${food.name}`);
-    setTimeout(() => setCopyStatus(null), 2500);
+    setQuickLoggingName(food.name);
+    try {
+      await addFoodItem({
+        date: activeDate,
+        mealType,
+        name: food.name,
+        calories: food.calories,
+        carbs: food.carbs,
+        fat: food.fat,
+        protein: food.protein,
+        serving: food.serving,
+        source: 'saved'
+      });
+      setCopyStatus(`Quick-logged ${food.name}`);
+      setTimeout(() => setCopyStatus(null), 2500);
+    } catch (err: any) {
+      console.error('Quick log failed:', err);
+      showErrorToast(err?.message || `Failed to log ${food.name}.`);
+    } finally {
+      setQuickLoggingName(null);
+    }
   };
 
   const handleDuplicateItemToToday = async (item: FoodItem) => {
-    await addFoodItem({
-      date: todayStr,
-      mealType: item.mealType,
-      name: item.name,
-      calories: item.calories,
-      carbs: item.carbs,
-      fat: item.fat,
-      protein: item.protein,
-      serving: item.serving || '1 portion',
-      source: item.source || 'saved'
-    });
-    setCopyStatus(`Duplicated "${item.name}" into today`);
-    setTimeout(() => setCopyStatus(null), 2500);
+    try {
+      await addFoodItem({
+        date: todayStr,
+        mealType: item.mealType,
+        name: item.name,
+        calories: item.calories,
+        carbs: item.carbs,
+        fat: item.fat,
+        protein: item.protein,
+        serving: item.serving || '1 portion',
+        source: item.source || 'saved'
+      });
+      setCopyStatus(`Duplicated "${item.name}" into today`);
+      setTimeout(() => setCopyStatus(null), 2500);
+    } catch (err: any) {
+      console.error('Duplicate item to today failed:', err);
+      showErrorToast(err?.message || 'Failed to duplicate food item.');
+    }
   };
 
   const handleSameAsUsual = async (mealType: MealType) => {
+    if (isLoggingUsualMeal) return;
     const combo = usualComboByMeal[mealType];
     if (!combo || combo.length === 0) {
       setCopyStatus(`Log ${mealType} once first to set your usual`);
       setTimeout(() => setCopyStatus(null), 2500);
       return;
     }
-    for (const f of combo) {
-      await addFoodItem({
-        date: activeDate,
-        mealType,
-        name: f.name,
-        calories: f.calories,
-        carbs: f.carbs,
-        fat: f.fat,
-        protein: f.protein,
-        serving: f.serving,
-        source: 'saved'
-      });
+    setIsLoggingUsualMeal(mealType);
+    try {
+      for (const f of combo) {
+        await addFoodItem({
+          date: activeDate,
+          mealType,
+          name: f.name,
+          calories: f.calories,
+          carbs: f.carbs,
+          fat: f.fat,
+          protein: f.protein,
+          serving: f.serving,
+          source: 'saved'
+        });
+      }
+      setCopyStatus(`Logged usual ${mealType} (${combo.length} item${combo.length > 1 ? 's' : ''})`);
+      setTimeout(() => setCopyStatus(null), 2500);
+    } catch (err: any) {
+      console.error('Log usual meal failed:', err);
+      showErrorToast(err?.message || `Failed to log usual ${mealType}.`);
+    } finally {
+      setIsLoggingUsualMeal(null);
     }
-    setCopyStatus(`Logged usual ${mealType} (${combo.length} item${combo.length > 1 ? 's' : ''})`);
-    setTimeout(() => setCopyStatus(null), 2500);
   };
 
   const handlePointerDownItem = (itemId: string, clientX: number) => {
@@ -809,9 +859,18 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
   };
 
   const handleSaveNote = async (itemId: string) => {
-    await updateFoodItem(itemId, { note: noteDraft.trim() || undefined });
-    setEditingNoteId(null);
-    setNoteDraft('');
+    if (savingNoteId) return;
+    setSavingNoteId(itemId);
+    try {
+      await updateFoodItem(itemId, { note: noteDraft.trim() || undefined });
+      setEditingNoteId(null);
+      setNoteDraft('');
+    } catch (err: any) {
+      console.error('Failed to save meal note:', err);
+      showErrorToast(err?.message || 'Failed to save meal note.');
+    } finally {
+      setSavingNoteId(null);
+    }
   };
 
   const mealsList: Array<{ type: MealType; title: string; ratio: number }> = [
@@ -1096,8 +1155,9 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                   try {
                     const res = await api.suggestFixMyDay(Math.abs(remaining), diaryItems);
                     setFixDayResult(res);
-                  } catch {
-                    // ignore
+                  } catch (err: any) {
+                    console.error('Fix my day calculation failed:', err);
+                    showErrorToast(err?.message || 'Could not calculate smart food swaps.');
                   } finally {
                     setIsFixingDay(false);
                   }
@@ -1641,12 +1701,13 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                   {hasUsual && (
                     <button
                       type="button"
+                      disabled={isLoggingUsualMeal === meal.type}
                       onClick={() => handleSameAsUsual(meal.type)}
                       title="Log your most common combination for this meal"
-                      className="px-2 py-1.5 bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-teal-300 rounded-xl transition-colors flex items-center gap-1 text-[11px] font-medium"
+                      className="px-2 py-1.5 bg-zinc-950 hover:bg-zinc-800 disabled:opacity-50 border border-zinc-800 text-zinc-300 hover:text-teal-300 rounded-xl transition-colors flex items-center gap-1 text-[11px] font-medium"
                     >
-                      <RotateCcw className="w-3 h-3 text-teal-400" />
-                      Same as usual
+                      <RotateCcw className={`w-3 h-3 text-teal-400 ${isLoggingUsualMeal === meal.type ? 'animate-spin' : ''}`} />
+                      {isLoggingUsualMeal === meal.type ? 'Logging...' : 'Same as usual'}
                     </button>
                   )}
                   <button
@@ -1670,11 +1731,14 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                     <button
                       key={qf.name}
                       type="button"
+                      disabled={quickLoggingName !== null}
                       onClick={() => handleQuickLog(meal.type, qf)}
-                      className="px-2 py-1 rounded-lg bg-zinc-950 hover:bg-teal-950/50 border border-zinc-800 hover:border-teal-500/40 text-[11px] text-zinc-300 hover:text-teal-300 shrink-0 flex items-center gap-1 transition-colors"
+                      className="px-2 py-1 rounded-lg bg-zinc-950 hover:bg-teal-950/50 disabled:opacity-50 border border-zinc-800 hover:border-teal-500/40 text-[11px] text-zinc-300 hover:text-teal-300 shrink-0 flex items-center gap-1 transition-colors"
                     >
                       <Plus className="w-2.5 h-2.5 text-teal-400" />
-                      <span className="truncate max-w-[110px]">{qf.name}</span>
+                      <span className="truncate max-w-[110px]">
+                        {quickLoggingName === qf.name ? 'Adding...' : qf.name}
+                      </span>
                       <span className="text-[10px] font-mono text-zinc-500">{qf.calories}</span>
                     </button>
                   ))}
@@ -1781,22 +1845,31 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                               {meal.type === 'dinner' && (
                                 <button
                                   type="button"
+                                  disabled={savingLeftoverId === item.id}
                                   onClick={async () => {
-                                    await addPantryEntry({
-                                      name: `${item.name} (Leftover)`,
-                                      quantity: item.serving || '1 portion',
-                                      category: 'leftover',
-                                      caloriesPerPortion: item.calories,
-                                      protein: item.protein,
-                                      carbs: item.carbs,
-                                      fat: item.fat,
-                                      isLeftover: true
-                                    });
-                                    setCopyStatus(`Saved "${item.name}" as leftover in Pantry`);
-                                    setTimeout(() => setCopyStatus(null), 2500);
+                                    setSavingLeftoverId(item.id);
+                                    try {
+                                      await addPantryEntry({
+                                        name: `${item.name} (Leftover)`,
+                                        quantity: item.serving || '1 portion',
+                                        category: 'leftover',
+                                        caloriesPerPortion: item.calories,
+                                        protein: item.protein,
+                                        carbs: item.carbs,
+                                        fat: item.fat,
+                                        isLeftover: true
+                                      });
+                                      setCopyStatus(`Saved "${item.name}" as leftover in Pantry`);
+                                      setTimeout(() => setCopyStatus(null), 2500);
+                                    } catch (err: any) {
+                                      console.error('Failed to save leftover to Pantry:', err);
+                                      showErrorToast(err?.message || 'Could not save leftover.');
+                                    } finally {
+                                      setSavingLeftoverId(null);
+                                    }
                                   }}
                                   title="Save dinner as leftover in Pantry"
-                                  className="p-1 text-zinc-600 hover:text-teal-400 rounded transition-colors"
+                                  className="p-1 text-zinc-600 hover:text-teal-400 disabled:opacity-50 rounded transition-colors"
                                 >
                                   <Package className="w-3.5 h-3.5" />
                                 </button>
@@ -1849,10 +1922,15 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                             <button
                               type="button"
                               onClick={async () => {
-                                await logFoodAgainTomorrow(item);
-                                setLongPressedItemId(null);
-                                setCopyStatus(`Logged "${item.name}" for tomorrow`);
-                                setTimeout(() => setCopyStatus(null), 2500);
+                                try {
+                                  await logFoodAgainTomorrow(item);
+                                  setLongPressedItemId(null);
+                                  setCopyStatus(`Logged "${item.name}" for tomorrow`);
+                                  setTimeout(() => setCopyStatus(null), 2500);
+                                } catch (err: any) {
+                                  console.error('Failed to log food for tomorrow:', err);
+                                  showErrorToast(err?.message || 'Could not schedule food for tomorrow.');
+                                }
                               }}
                               className="px-2.5 py-1 bg-teal-500 hover:bg-teal-400 text-zinc-950 font-semibold rounded-lg text-[11px] flex items-center gap-1"
                             >
@@ -1874,11 +1952,12 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                             />
                             <button
                               type="button"
+                              disabled={savingNoteId === item.id}
                               onClick={() => handleSaveNote(item.id)}
-                              className="px-2.5 py-1 bg-teal-500 text-zinc-950 font-semibold rounded-lg text-[11px] flex items-center gap-1"
+                              className="px-2.5 py-1 bg-teal-500 disabled:opacity-50 text-zinc-950 font-semibold rounded-lg text-[11px] flex items-center gap-1"
                             >
                               <Check className="w-3 h-3" />
-                              Save
+                              {savingNoteId === item.id ? 'Saving...' : 'Save'}
                             </button>
                           </div>
                         )}
@@ -1936,8 +2015,9 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                       }
                       setCopyStatus(`Added ${(res.items || []).length} items from receipt`);
                       setTimeout(() => setCopyStatus(null), 3000);
-                    } catch {
-                      // ignore
+                    } catch (err: any) {
+                      console.error('Receipt scan failed:', err);
+                      showErrorToast(err?.message || 'Could not scan receipt image.');
                     } finally {
                       setIsKitchenAiBusy(false);
                     }
@@ -1973,8 +2053,9 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                         file.type
                       );
                       setKitchenMeals(res.meals || []);
-                    } catch {
-                      // ignore
+                    } catch (err: any) {
+                      console.error('Fridge photo analysis failed:', err);
+                      showErrorToast(err?.message || 'Could not analyze fridge photo.');
                     } finally {
                       setIsKitchenAiBusy(false);
                     }
@@ -1991,13 +2072,21 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!newPantryName.trim()) return;
-            await addPantryEntry({
-              name: newPantryName.trim(),
-              quantity: newPantryQty.trim() || '1 unit',
-              category: 'pantry'
-            });
-            setNewPantryName('');
+            if (!newPantryName.trim() || isSavingPantry) return;
+            setIsSavingPantry(true);
+            try {
+              await addPantryEntry({
+                name: newPantryName.trim(),
+                quantity: newPantryQty.trim() || '1 unit',
+                category: 'pantry'
+              });
+              setNewPantryName('');
+            } catch (err: any) {
+              console.error('Add pantry item failed:', err);
+              showErrorToast(err?.message || 'Failed to add pantry item.');
+            } finally {
+              setIsSavingPantry(false);
+            }
           }}
           className="flex gap-2"
         >
@@ -2010,9 +2099,10 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
           />
           <button
             type="submit"
-            className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-teal-400 rounded-xl text-xs font-medium shrink-0"
+            disabled={isSavingPantry || !newPantryName.trim()}
+            className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-teal-400 rounded-xl text-xs font-medium shrink-0"
           >
-            Add
+            {isSavingPantry ? 'Adding...' : 'Add'}
           </button>
         </form>
 
@@ -2058,8 +2148,9 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                 }
               );
               setKitchenMeals(res.meals || []);
-            } catch {
-              // ignore
+            } catch (err: any) {
+              console.error('What can I make failed:', err);
+              showErrorToast(err?.message || 'Could not generate pantry meal ideas.');
             } finally {
               setIsKitchenAiBusy(false);
             }
@@ -2093,22 +2184,33 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                 </div>
                 <button
                   type="button"
-                  onClick={() =>
-                    addFoodItem({
-                      date: activeDate,
-                      mealType: 'dinner',
-                      name: m.name,
-                      calories: m.calories,
-                      protein: m.protein,
-                      carbs: m.carbs,
-                      fat: m.fat,
-                      serving: '1 portion',
-                      source: 'recipe'
-                    })
-                  }
-                  className="px-2.5 py-1.5 bg-teal-500 text-zinc-950 font-semibold rounded-lg text-[11px] shrink-0"
+                  disabled={loggingKitchenIdx === idx}
+                  onClick={async () => {
+                    setLoggingKitchenIdx(idx);
+                    try {
+                      await addFoodItem({
+                        date: activeDate,
+                        mealType: 'dinner',
+                        name: m.name,
+                        calories: m.calories,
+                        protein: m.protein,
+                        carbs: m.carbs,
+                        fat: m.fat,
+                        serving: '1 portion',
+                        source: 'recipe'
+                      });
+                      setCopyStatus(`Logged "${m.name}" to dinner`);
+                      setTimeout(() => setCopyStatus(null), 2500);
+                    } catch (err: any) {
+                      console.error('Failed to log kitchen meal:', err);
+                      showErrorToast(err?.message || 'Failed to log meal.');
+                    } finally {
+                      setLoggingKitchenIdx(null);
+                    }
+                  }}
+                  className="px-2.5 py-1.5 bg-teal-500 disabled:opacity-50 text-zinc-950 font-semibold rounded-lg text-[11px] shrink-0"
                 >
-                  Log
+                  {loggingKitchenIdx === idx ? 'Logging...' : 'Log'}
                 </button>
               </div>
             ))}
@@ -2240,20 +2342,28 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
           />
           <button
             type="button"
-            disabled={!journalDraft.trim()}
+            disabled={!journalDraft.trim() || isSavingReflection}
             onClick={async () => {
               const trimmed = journalDraft.trim();
-              if (!trimmed) return;
-              await saveTodayHabit({
-                journalPrompt: 'How did today go?',
-                journalAnswer: trimmed
-              });
-              setJournalSavedMsg(true);
-              setTimeout(() => setJournalSavedMsg(false), 3000);
+              if (!trimmed || isSavingReflection) return;
+              setIsSavingReflection(true);
+              try {
+                await saveTodayHabit({
+                  journalPrompt: 'How did today go?',
+                  journalAnswer: trimmed
+                });
+                setJournalSavedMsg(true);
+                setTimeout(() => setJournalSavedMsg(false), 3000);
+              } catch (err: any) {
+                console.error('Failed to save reflection:', err);
+                showErrorToast(err?.message || 'Failed to save reflection.');
+              } finally {
+                setIsSavingReflection(false);
+              }
             }}
             className="px-3 py-2 bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-zinc-950 font-semibold rounded-xl text-xs shrink-0"
           >
-            Save
+            {isSavingReflection ? 'Saving...' : 'Save'}
           </button>
         </div>
       </div>
@@ -2273,17 +2383,25 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!cravingFood.trim()) return;
-            const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-            await addCravingItem({
-              date: activeDate,
-              time: nowTime,
-              wantedFood: cravingFood.trim(),
-              intensity: cravingIntensity,
-              trigger: cravingTrigger.trim() || undefined
-            });
-            setCravingFood('');
-            setCravingTrigger('');
+            if (!cravingFood.trim() || isSavingCraving) return;
+            setIsSavingCraving(true);
+            try {
+              const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+              await addCravingItem({
+                date: activeDate,
+                time: nowTime,
+                wantedFood: cravingFood.trim(),
+                intensity: cravingIntensity,
+                trigger: cravingTrigger.trim() || undefined
+              });
+              setCravingFood('');
+              setCravingTrigger('');
+            } catch (err: any) {
+              console.error('Failed to log craving:', err);
+              showErrorToast(err?.message || 'Failed to log craving.');
+            } finally {
+              setIsSavingCraving(false);
+            }
           }}
           className="space-y-2.5"
         >
@@ -2323,10 +2441,11 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
             </div>
             <button
               type="submit"
-              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-teal-400 rounded-xl text-xs font-medium flex items-center gap-1"
+              disabled={isSavingCraving || !cravingFood.trim()}
+              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-teal-400 rounded-xl text-xs font-medium flex items-center gap-1"
             >
               <Plus className="w-3.5 h-3.5" />
-              Log Craving
+              {isSavingCraving ? 'Saving...' : 'Log Craving'}
             </button>
           </div>
         </form>

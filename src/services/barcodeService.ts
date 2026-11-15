@@ -161,3 +161,76 @@ export async function lookupBarcodeProduct(barcode: string): Promise<BarcodeProd
     return null;
   }
 }
+
+export interface OpenFoodFactsSearchItem {
+  name: string;
+  kcal: number;
+  protein: number;
+  carbs: number;
+  fat: number;
+  brand?: string;
+}
+
+export async function searchOpenFoodFacts(query: string): Promise<OpenFoodFactsSearchItem[]> {
+  const clean = String(query || '').trim();
+  if (!clean || clean.length < 2) return [];
+
+  const endpoints = [
+    `https://world.openfoodfacts.net/api/v2/search?search_terms=${encodeURIComponent(clean)}&page_size=5&fields=product_name,nutriments,brands`,
+    `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(clean)}&search_simple=1&action=process&json=1&page_size=5`
+  ];
+
+  for (const url of endpoints) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': OPEN_FOOD_FACTS_USER_AGENT,
+          Accept: 'application/json'
+        },
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) continue;
+      const data = await res.json();
+      const rawProducts = Array.isArray(data?.products) ? data.products : [];
+      if (rawProducts.length === 0) continue;
+
+      const items: OpenFoodFactsSearchItem[] = [];
+      for (const p of rawProducts) {
+        const rawName = p.product_name || p.product_name_en || p.generic_name;
+        if (!rawName) continue;
+        const n = p.nutriments || {};
+        let cal100 = n['energy-kcal_100g'] ?? n['energy-kcal'] ?? n['energy-kcal_value'];
+        if (cal100 === undefined && n['energy_100g']) {
+          cal100 = Math.round(Number(n['energy_100g']) / 4.184);
+        }
+        const kcal = Math.max(0, Math.round(Number(cal100) || 0));
+        const protein = Math.max(0, Math.round((Number(n['proteins_100g'] ?? 0) || 0) * 10) / 10);
+        const carbs = Math.max(0, Math.round((Number(n['carbohydrates_100g'] ?? 0) || 0) * 10) / 10);
+        const fat = Math.max(0, Math.round((Number(n['fat_100g'] ?? 0) || 0) * 10) / 10);
+
+        if (kcal > 0 || protein > 0 || carbs > 0 || fat > 0) {
+          const brand = typeof p.brands === 'string' && p.brands.trim() ? p.brands.trim() : '';
+          const name =
+            brand && !rawName.toLowerCase().includes(brand.toLowerCase())
+              ? `${rawName.trim()} (${brand})`
+              : rawName.trim();
+
+          items.push({ name, kcal, protein, carbs, fat, brand });
+        }
+      }
+
+      if (items.length > 0) {
+        return items;
+      }
+    } catch {
+      // Continue to next endpoint or return empty
+    }
+  }
+
+  return [];
+}
+

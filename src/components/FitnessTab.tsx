@@ -33,7 +33,8 @@ export const FitnessTab: React.FC = () => {
     allExercises,
     addExerciseItem,
     deleteExerciseItem,
-    triggerUndoableDelete
+    triggerUndoableDelete,
+    showErrorToast
   } = useApp();
 
   // Natural Language In-Code AI Exercise Logger (#16 draft save)
@@ -68,6 +69,8 @@ export const FitnessTab: React.FC = () => {
 
   // #22 Body Measurements
   const [measurements, setMeasurements] = useState<BodyMeasurement[]>([]);
+  const [isSavingMeasurement, setIsSavingMeasurement] = useState(false);
+  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [chestCm, setChestCm] = useState('');
   const [waistCm, setWaistCm] = useState('');
   const [armsCm, setArmsCm] = useState('');
@@ -101,8 +104,9 @@ export const FitnessTab: React.FC = () => {
         setCompareLeftId(beforeItem.id);
         setCompareRightId(afterItem.id);
       }
-    } catch {
-      // ignore
+    } catch (err: any) {
+      console.error('Failed to load fitness measurements/photos:', err);
+      showErrorToast(err?.message || 'Failed to load measurements or photos.');
     }
   };
 
@@ -227,8 +231,8 @@ export const FitnessTab: React.FC = () => {
           setDailyRecommendation(res.recommendation);
         }
       })
-      .catch(() => {
-        // fallback handled in api/server
+      .catch((err) => {
+        console.error('Failed to fetch exercise recommendation:', err);
       });
   }, [isLoading, userId, last7DaysExercises, profile.goalSpeed, profile.goal, profile.goalWeightKg, profile.currentWeightKg, profile.dailyActivity, profile.activity, profile.fitnessLevel]);
 
@@ -309,15 +313,18 @@ export const FitnessTab: React.FC = () => {
                 [savedExercise.id]: ratingRes
               }));
             }
-          } catch {
-            // ignore rating errors
+          } catch (ratingErr) {
+            console.error('Exercise rating request failed:', ratingErr);
           } finally {
             setIsRatingLoading(false);
           }
         }
       }
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      console.error('Failed to log exercise:', err);
+      const msg = err?.message || 'Could not log exercise.';
+      setExerciseError(msg);
+      showErrorToast(msg);
     } finally {
       setIsSubmitting(false);
     }
@@ -325,42 +332,64 @@ export const FitnessTab: React.FC = () => {
 
   const handleAddMeasurement = async (e: React.FormEvent) => {
     e.preventDefault();
-    const entry = await api.addMeasurement({
-      date: activeDate,
-      chestCm: chestCm ? Number(chestCm) : undefined,
-      waistCm: waistCm ? Number(waistCm) : undefined,
-      armsCm: armsCm ? Number(armsCm) : undefined,
-      hipsCm: hipsCm ? Number(hipsCm) : undefined,
-      thighCm: thighCm ? Number(thighCm) : undefined
-    });
-    setMeasurements(prev => [...prev, entry].sort((a, b) => a.date.localeCompare(b.date)));
-    setChestCm('');
-    setWaistCm('');
-    setArmsCm('');
-    setHipsCm('');
-    setThighCm('');
+    if (isSavingMeasurement) return;
+    setIsSavingMeasurement(true);
+    try {
+      const entry = await api.addMeasurement({
+        date: activeDate,
+        chestCm: chestCm ? Number(chestCm) : undefined,
+        waistCm: waistCm ? Number(waistCm) : undefined,
+        armsCm: armsCm ? Number(armsCm) : undefined,
+        hipsCm: hipsCm ? Number(hipsCm) : undefined,
+        thighCm: thighCm ? Number(thighCm) : undefined
+      });
+      setMeasurements(prev => [...prev, entry].sort((a, b) => a.date.localeCompare(b.date)));
+      setChestCm('');
+      setWaistCm('');
+      setArmsCm('');
+      setHipsCm('');
+      setThighCm('');
+    } catch (err: any) {
+      console.error('Failed to save body measurements:', err);
+      showErrorToast(err?.message || 'Failed to save body measurements.');
+    } finally {
+      setIsSavingMeasurement(false);
+    }
   };
 
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    e.target.value = '';
+    if (!file || isUploadingPhoto) return;
     const reader = new FileReader();
     reader.onload = async () => {
-      const dataUrl = String(reader.result);
-      const saved = await api.addProgressPhoto({
-        date: activeDate,
-        label: photoLabel,
-        dataUrl,
-        weightKg: profile.currentWeightKg,
-        note: photoNote.trim() || undefined
-      });
-      setPhotos(prev => {
-        const next = [...prev, saved];
-        if (!compareLeftId) setCompareLeftId(saved.id);
-        else if (!compareRightId) setCompareRightId(saved.id);
-        return next;
-      });
-      setPhotoNote('');
+      setIsUploadingPhoto(true);
+      try {
+        const dataUrl = String(reader.result);
+        const saved = await api.addProgressPhoto({
+          date: activeDate,
+          label: photoLabel,
+          dataUrl,
+          weightKg: profile.currentWeightKg,
+          note: photoNote.trim() || undefined
+        });
+        setPhotos(prev => {
+          const next = [...prev, saved];
+          if (!compareLeftId) setCompareLeftId(saved.id);
+          else if (!compareRightId) setCompareRightId(saved.id);
+          return next;
+        });
+        setPhotoNote('');
+      } catch (err: any) {
+        console.error('Failed to save progress photo:', err);
+        showErrorToast(err?.message || 'Failed to upload progress photo.');
+      } finally {
+        setIsUploadingPhoto(false);
+      }
+    };
+    reader.onerror = () => {
+      console.error('Failed to read selected progress photo file');
+      showErrorToast('Could not read the selected image file.');
     };
     reader.readAsDataURL(file);
   };
@@ -715,10 +744,11 @@ export const FitnessTab: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="w-full py-2 bg-zinc-800 hover:bg-zinc-700 text-teal-400 font-semibold rounded-xl text-xs flex items-center justify-center gap-1"
+            disabled={isSavingMeasurement}
+            className="w-full py-2 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-teal-400 font-semibold rounded-xl text-xs flex items-center justify-center gap-1"
           >
             <Plus className="w-3.5 h-3.5" />
-            Save Measurements for {activeDate}
+            {isSavingMeasurement ? 'Saving...' : `Save Measurements for ${activeDate}`}
           </button>
         </form>
 
@@ -790,10 +820,10 @@ export const FitnessTab: React.FC = () => {
             placeholder="Note (optional)"
             className="flex-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-100"
           />
-          <label className="px-3 py-2 bg-teal-500 hover:bg-teal-400 text-zinc-950 font-semibold rounded-xl text-xs cursor-pointer shrink-0 flex items-center gap-1">
+          <label className={`px-3 py-2 bg-teal-500 hover:bg-teal-400 text-zinc-950 font-semibold rounded-xl text-xs cursor-pointer shrink-0 flex items-center gap-1 ${isUploadingPhoto ? 'opacity-50 pointer-events-none' : ''}`}>
             <Camera className="w-3.5 h-3.5" />
-            Add
-            <input type="file" accept="image/*" onChange={handlePhotoUpload} className="hidden" />
+            {isUploadingPhoto ? 'Saving...' : 'Add'}
+            <input type="file" accept="image/*" disabled={isUploadingPhoto} onChange={handlePhotoUpload} className="hidden" />
           </label>
         </div>
 

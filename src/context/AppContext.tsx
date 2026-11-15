@@ -34,6 +34,11 @@ export interface UndoToastItem {
   onUndo: () => Promise<void>;
 }
 
+export interface ErrorToastItem {
+  id: string;
+  message: string;
+}
+
 export type FastingPreset = '16:8' | '18:6' | '20:4' | '5:2';
 
 interface AppContextType {
@@ -108,6 +113,9 @@ interface AppContextType {
   showUndoToast: (label: string, onUndo: () => Promise<void>) => void;
   triggerUndoableDelete: (label: string, onDelete: () => Promise<void>, onUndo: () => Promise<void>) => Promise<void>;
   dismissUndoToast: () => void;
+  errorToast: ErrorToastItem | null;
+  showErrorToast: (message: string) => void;
+  dismissErrorToast: () => void;
   // Actions
   addFoodItem: (food: Omit<FoodItem, 'id' | 'userId' | 'createdAt'>) => Promise<FoodItem>;
   updateFoodItem: (id: string, updates: Partial<FoodItem>) => Promise<void>;
@@ -424,6 +432,8 @@ export const AppProvider: React.FC<{
 
   const [undoToast, setUndoToast] = useState<UndoToastItem | null>(null);
   const undoTimerRef = useRef<number | null>(null);
+  const [errorToast, setErrorToast] = useState<ErrorToastItem | null>(null);
+  const errorTimerRef = useRef<number | null>(null);
 
   // Compute targets
   const dailyCalories = calculateDailyCalorieTarget(profile);
@@ -578,6 +588,25 @@ export const AppProvider: React.FC<{
       window.clearTimeout(undoTimerRef.current);
     }
     setUndoToast(null);
+  }, []);
+
+  const showErrorToast = useCallback((message: string) => {
+    const clean = String(message || 'Something went wrong. Please try again.').trim();
+    if (errorTimerRef.current) {
+      window.clearTimeout(errorTimerRef.current);
+    }
+    const id = `err_${Date.now()}`;
+    setErrorToast({ id, message: clean });
+    errorTimerRef.current = window.setTimeout(() => {
+      setErrorToast(null);
+    }, 6000);
+  }, []);
+
+  const dismissErrorToast = useCallback(() => {
+    if (errorTimerRef.current) {
+      window.clearTimeout(errorTimerRef.current);
+    }
+    setErrorToast(null);
   }, []);
 
   const triggerUndoableDelete = useCallback(async (
@@ -800,8 +829,8 @@ export const AppProvider: React.FC<{
             triggerCssConfetti();
           }
         }
-      } catch {
-        // ignore streak sync error
+      } catch (err) {
+        console.error('evaluateGamificationTriggers streak sync error:', err);
       }
     },
     [macroTarget.calories, macroTarget.proteinGrams, pushCelebrationToast, triggerCssConfetti, userId]
@@ -822,20 +851,24 @@ export const AppProvider: React.FC<{
       void evaluateGamificationTriggers(prevDaySnapshot, nextDaySnapshot, prevStreak);
     } else {
       triggerHaptic('medium');
-      void api.recalculateAndPersistStreak().then((streakRes) => {
-        setProfile((prev) => ({
-          ...prev,
-          currentStreak: streakRes.currentStreak,
-          longestStreak: streakRes.longestStreak,
-          lastLoggedDate: streakRes.lastLoggedDate || undefined
-        }));
-        setStats((prev) => ({
-          ...prev,
-          currentStreak: streakRes.currentStreak,
-          foodStreak: streakRes.currentStreak,
-          longestStreak: streakRes.longestStreak
-        }));
-      });
+      void api.recalculateAndPersistStreak()
+        .then((streakRes) => {
+          setProfile((prev) => ({
+            ...prev,
+            currentStreak: streakRes.currentStreak,
+            longestStreak: streakRes.longestStreak,
+            lastLoggedDate: streakRes.lastLoggedDate || undefined
+          }));
+          setStats((prev) => ({
+            ...prev,
+            currentStreak: streakRes.currentStreak,
+            foodStreak: streakRes.currentStreak,
+            longestStreak: streakRes.longestStreak
+          }));
+        })
+        .catch((err) => {
+          console.error('addFoodItem streak recalculation failed:', err);
+        });
     }
     setAllDiaryItems(prev => [...prev, item]);
     loadGeneralData();
@@ -858,20 +891,24 @@ export const AppProvider: React.FC<{
     setDiaryItems(prev => prev.filter(i => i.id !== id));
     setAllDiaryItems(prev => prev.filter(i => i.id !== id));
     await api.deleteFood(id);
-    void api.recalculateAndPersistStreak().then((streakRes) => {
-      setProfile((prev) => ({
-        ...prev,
-        currentStreak: streakRes.currentStreak,
-        longestStreak: streakRes.longestStreak,
-        lastLoggedDate: streakRes.lastLoggedDate || undefined
-      }));
-      setStats((prev) => ({
-        ...prev,
-        currentStreak: streakRes.currentStreak,
-        foodStreak: streakRes.currentStreak,
-        longestStreak: streakRes.longestStreak
-      }));
-    });
+    void api.recalculateAndPersistStreak()
+      .then((streakRes) => {
+        setProfile((prev) => ({
+          ...prev,
+          currentStreak: streakRes.currentStreak,
+          longestStreak: streakRes.longestStreak,
+          lastLoggedDate: streakRes.lastLoggedDate || undefined
+        }));
+        setStats((prev) => ({
+          ...prev,
+          currentStreak: streakRes.currentStreak,
+          foodStreak: streakRes.currentStreak,
+          longestStreak: streakRes.longestStreak
+        }));
+      })
+      .catch((err) => {
+        console.error('deleteFoodItem streak recalculation failed:', err);
+      });
     if (target) {
       showUndoToast(`Deleted "${target.name}"`, async () => {
         const { id: _id, userId: _u, createdAt: _c, ...rest } = target;
@@ -1001,8 +1038,9 @@ export const AppProvider: React.FC<{
       setProfile(prev => ({ ...prev, ...profileUpdates }));
       try {
         await api.updateProfile(profileUpdates);
-      } catch {
-        // sync handled by offline cache
+      } catch (err) {
+        console.error('addWeightLog profile update failed:', err);
+        showErrorToast('Weight saved locally, but syncing updated targets failed.');
       }
     } else {
       setProfile(prev => ({ ...prev, currentWeightKg: weightKg }));
@@ -1163,8 +1201,9 @@ export const AppProvider: React.FC<{
   const resetGuestSession = async () => {
     try {
       await api.clearAllData();
-    } catch {
-      // ignore
+    } catch (err) {
+      console.error('resetGuestSession clearAllData error:', err);
+      showErrorToast('Could not clear cached guest data.');
     }
     const now = Date.now();
     localStorage.setItem('forkcount_guest_started_at', String(now));
@@ -1180,12 +1219,12 @@ export const AppProvider: React.FC<{
     try {
       await supabase.auth.signOut();
     } catch (err) {
-      console.warn('Supabase signOut error:', err);
+      console.error('Supabase signOut error:', err);
     } finally {
       try {
         api.logout();
       } catch (err) {
-        console.warn('api.logout error:', err);
+        console.error('api.logout error:', err);
       }
       setUserId('');
       setUserEmail('');
@@ -1216,9 +1255,6 @@ export const AppProvider: React.FC<{
       if (isStandalonePwa()) {
         setAuthModalMode('login');
         setIsAuthModalOpen(true);
-      } else if (typeof window !== 'undefined') {
-        window.history.pushState({}, '', '/');
-        window.dispatchEvent(new PopStateEvent('popstate'));
       }
     }
   }, []);
@@ -1297,6 +1333,9 @@ export const AppProvider: React.FC<{
         showUndoToast,
         triggerUndoableDelete,
         dismissUndoToast,
+        errorToast,
+        showErrorToast,
+        dismissErrorToast,
         addFoodItem,
         updateFoodItem,
         deleteFoodItem,
@@ -1335,6 +1374,23 @@ export const AppProvider: React.FC<{
             onClick={() => setOfflineWarning(null)}
             className="text-amber-400 hover:text-amber-100 font-bold text-xs ml-2 px-1.5 py-0.5 rounded bg-amber-900/50"
             aria-label="Dismiss offline warning"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+      {errorToast && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="fixed top-14 left-1/2 -translate-x-1/2 z-[120] max-w-md w-[92%] bg-rose-950/95 border border-rose-500/60 rounded-xl px-4 py-2.5 text-xs text-rose-100 shadow-2xl flex items-center justify-between gap-3 no-print"
+        >
+          <span className="font-medium">{errorToast.message}</span>
+          <button
+            type="button"
+            onClick={dismissErrorToast}
+            className="text-rose-300 hover:text-white font-bold text-xs px-2 py-0.5 rounded bg-rose-900/60 shrink-0"
+            aria-label="Dismiss error notification"
           >
             ✕
           </button>

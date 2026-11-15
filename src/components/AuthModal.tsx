@@ -105,26 +105,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
     if (isIncompleteSignup) {
       if (userId && !userId.startsWith('guest_')) {
         try {
-          await api.deleteAccount().catch(() => {});
+          await api.deleteAccount().catch((err) => {
+            console.error('Failed to delete incomplete account on cancel:', err);
+          });
         } catch (err) {
-          console.warn('Failed to delete incomplete account on cancel:', err);
+          console.error('Failed to delete incomplete account on cancel:', err);
         }
       }
       try {
         await signOutUser();
       } catch (err) {
-        console.warn('signOutUser on cancel error:', err);
+        console.error('signOutUser on cancel error:', err);
       }
       try {
         api.logout();
       } catch (err) {
-        console.warn('api.logout on cancel error:', err);
+        console.error('api.logout on cancel error:', err);
       }
     } else {
       if (!userId || userId.startsWith('guest_')) {
         try {
           api.logout();
-        } catch {}
+        } catch (err) {
+          console.error('api.logout on guest cancel error:', err);
+        }
       }
     }
 
@@ -167,12 +171,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
     }
 
     closeAuthModal();
-
-    // 4. Only return to "/" landing page in regular browser mode
-    if (!isStandalone && typeof window !== 'undefined') {
-      window.history.pushState({}, '', '/');
-      window.dispatchEvent(new PopStateEvent('popstate'));
-    }
   };
 
   const [mode, setMode] = useState<'signup' | 'login'>(authModalMode || 'login');
@@ -404,13 +402,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
   const handleGoogleOAuth = async () => {
     setErrorMsg('');
     try {
-      const redirectTarget = isStandalone ? `${window.location.origin}/` : `${window.location.origin}/dashboard`;
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
-        options: { redirectTo: redirectTarget }
+        options: { redirectTo: 'https://forkcount.github.io' }
       });
       if (error) throw error;
     } catch (err: any) {
+      console.error('Google OAuth error:', err);
       setErrorMsg(err.message || 'Google sign in failed');
     }
   };
@@ -418,13 +416,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
   const handleFacebookOAuth = async () => {
     setErrorMsg('');
     try {
-      const redirectTarget = isStandalone ? `${window.location.origin}/` : `${window.location.origin}/dashboard`;
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'facebook',
-        options: { redirectTo: redirectTarget }
+        options: { redirectTo: 'https://forkcount.github.io' }
       });
       if (error) throw error;
     } catch (err: any) {
+      console.error('Facebook OAuth error:', err);
       setErrorMsg(err.message || 'Facebook sign in failed');
     }
   };
@@ -842,11 +840,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
                   try {
                     const { error } = await supabase.auth.resend({
                       type: 'signup',
-                      email: email.trim().toLowerCase()
+                      email: email.trim().toLowerCase(),
+                      options: {
+                        emailRedirectTo: 'https://forkcount.github.io'
+                      }
                     });
                     if (error) throw error;
                     setResendSuccess(true);
                   } catch (err: any) {
+                    console.error('Resend verification email failed:', err);
                     setErrorMsg(err.message || 'Failed to resend email');
                   } finally {
                     setIsResending(false);

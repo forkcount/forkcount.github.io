@@ -2154,6 +2154,49 @@ function findBestFoodMatch(foodPhrase: string): LocalFoodEntry | null {
   return null;
 }
 
+export function parseQuantityAndFoodName(input: string): { quantity: string; foodName: string } {
+  const trimmed = String(input || '').trim();
+  if (!trimmed) {
+    return { quantity: '100g', foodName: '' };
+  }
+
+  // Handle leading quantity: e.g. "56g Georgian spinach walnut salad", "2 cups Greek yogurt", "100 g chicken", "1/2 cup oatmeal", "1 slice sourdough"
+  const leadingMatch = trimmed.match(
+    /^((?:\d+(?:[.,/]\d+)?|\b(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|half|quarter)\b)\s*(?:g|grams?|kg|kilograms?|ml|milliliters?|l|liters?|oz|ounces?|lbs?|pounds?|cups?|tbsp|tablespoons?|tsp|teaspoons?|slices?|pieces?|servings?|portion|bowl|handful)?)\s*(?:of\s+)?(.+)$/i
+  );
+
+  if (leadingMatch && leadingMatch[1] && leadingMatch[2] && leadingMatch[2].trim().length > 0) {
+    const rawQty = leadingMatch[1].trim();
+    const normalizedQty = /^\d+(?:[.,]\d+)?\s*g$/i.test(rawQty)
+      ? rawQty.replace(/\s+/g, '')
+      : rawQty;
+    return {
+      quantity: normalizedQty,
+      foodName: leadingMatch[2].trim().replace(/^of\s+/i, '')
+    };
+  }
+
+  // Handle trailing quantity: e.g. "Georgian spinach walnut salad 56g", "Greek yogurt, 100g"
+  const trailingMatch = trimmed.match(
+    /^(.+?)\s*[,\-(]?\s*(\d+(?:[.,]\d+)?\s*(?:g|grams?|kg|ml|oz|lbs?|cups?|slices?|servings?))\)?$/i
+  );
+  if (trailingMatch && trailingMatch[1] && trailingMatch[2]) {
+    const rawQty = trailingMatch[2].trim();
+    const normalizedQty = /^\d+(?:[.,]\d+)?\s*g$/i.test(rawQty)
+      ? rawQty.replace(/\s+/g, '')
+      : rawQty;
+    return {
+      quantity: normalizedQty,
+      foodName: trailingMatch[1].trim()
+    };
+  }
+
+  return {
+    quantity: '100g',
+    foodName: trimmed
+  };
+}
+
 export function extractUsdaCandidateQuery(rawInput: string): {
   shouldSearchUsda: boolean;
   cleanQuery: string;

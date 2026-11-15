@@ -563,26 +563,32 @@ class ApiService {
 
     if (isEmail) {
       try {
-        const { data: prof } = await supabase
+        const { data: prof, error: profErr } = await supabase
           .from('profiles')
           .select('email')
           .eq('email', targetEmail)
           .maybeSingle();
+        if (profErr) console.error('requestPasswordReset email lookup error:', profErr);
         profileData = prof;
-      } catch {}
+      } catch (err) {
+        console.error('requestPasswordReset email lookup exception:', err);
+      }
     } else {
       const cleanUsername = rawInput.toLowerCase().replace(/^@/, '');
       try {
-        const { data: prof } = await supabase
+        const { data: prof, error: profErr } = await supabase
           .from('profiles')
           .select('email')
           .eq('username', cleanUsername)
           .maybeSingle();
+        if (profErr) console.error('requestPasswordReset username lookup error:', profErr);
         if (prof?.email) {
           profileData = prof;
           targetEmail = prof.email;
         }
-      } catch {}
+      } catch (err) {
+        console.error('requestPasswordReset username lookup exception:', err);
+      }
     }
 
     // Check localCache and RESTORED_DB if not found in Supabase
@@ -612,12 +618,16 @@ class ApiService {
     let resetSent = false;
     try {
       const { error } = await supabase.auth.resetPasswordForEmail(targetEmail, {
-        redirectTo: typeof window !== 'undefined' ? `${window.location.origin}/?resetToken=true` : undefined
+        redirectTo: 'https://forkcount.github.io/?resetToken=true'
       });
-      if (!error) {
+      if (error) {
+        console.error('Supabase resetPasswordForEmail error:', error);
+      } else {
         resetSent = true;
       }
-    } catch {}
+    } catch (err) {
+      console.error('Supabase resetPasswordForEmail exception:', err);
+    }
 
     // Fallback to server /api/auth/forgot-password if needed
     if (!resetSent) {
@@ -629,8 +639,12 @@ class ApiService {
         });
         if (resp.ok) {
           resetSent = true;
+        } else {
+          console.error('Fallback /api/auth/forgot-password failed:', resp.status);
         }
-      } catch {}
+      } catch (err) {
+        console.error('Fallback /api/auth/forgot-password exception:', err);
+      }
     }
 
     if (!resetSent && !profileData) {
@@ -671,8 +685,8 @@ class ApiService {
       this.activeUnsubscribe = () => {
         supabase.removeChannel(channel);
       };
-    } catch {
-      // Offline fallback
+    } catch (err) {
+      console.error('initRealtimeSync failed:', err);
     }
   }
 
@@ -683,7 +697,8 @@ class ApiService {
     userId?: string;
   }> {
     try {
-      const { data: { session } } = await supabase.auth.getSession();
+      const { data: { session }, error } = await supabase.auth.getSession();
+      if (error) console.error('verifyStoredSessionOnLoad getSession error:', error);
       if (session?.user) {
         this.setToken(session.user.id, false);
         return {
@@ -691,7 +706,9 @@ class ApiService {
           userId: session.user.id
         };
       }
-    } catch {}
+    } catch (err) {
+      console.error('verifyStoredSessionOnLoad exception:', err);
+    }
 
     const devRecord = getStoredDevDeviceRecord();
     const hasDevDevice =
@@ -790,11 +807,13 @@ class ApiService {
           .eq('id', activeId)
           .maybeSingle();
         if (error) {
+          console.error('initSession profiles read error:', error);
           profileReadErrored = true;
         } else {
           userProfile = data;
         }
-      } catch {
+      } catch (err) {
+        console.error('initSession profiles read exception:', err);
         profileReadErrored = true;
       }
       if (!profileReadErrored && !userProfile && sessionUser && (sessionUser.user_metadata?.username || sessionUser.email)) {
@@ -810,7 +829,9 @@ class ApiService {
           exclusions: [],
           is_dev: isDevAccountId,
           last_login: new Date().toISOString()
-        }).catch(() => {});
+        }).catch((err) => {
+          console.error('initSession fallback profile upsert error:', err);
+        });
       }
     }
 
@@ -826,7 +847,9 @@ class ApiService {
             userProfile = pData.profile;
           }
         }
-      } catch {}
+      } catch (err) {
+        console.error('initSession /api/profile fetch error:', err);
+      }
     }
 
     const metaUsername = sessionUser?.user_metadata?.username || '';
@@ -1040,6 +1063,7 @@ class ApiService {
       email: realEmail,
       password,
       options: {
+        emailRedirectTo: 'https://forkcount.github.io',
         data: {
           username: cleanUsername
         }
@@ -1121,7 +1145,9 @@ class ApiService {
           email: realEmail,
           name: cleanUsername
         })
-      }).catch(() => {});
+      }).catch((err) => {
+        console.error('sync-signup-profile fetch error:', err);
+      });
 
       return {
         userId,
@@ -1161,14 +1187,17 @@ class ApiService {
 
       // 1. Authenticate against Supabase Auth if seeded via supabase_setup.sql
       try {
-        const { data: sbAuth } = await supabase.auth.signInWithPassword({
+        const { data: sbAuth, error: sbErr } = await supabase.auth.signInWithPassword({
           email,
           password: trimmedPassword
         });
+        if (sbErr) console.error('Dev Supabase signIn error:', sbErr);
         if (sbAuth?.user?.id) {
           devUserId = sbAuth.user.id;
         }
-      } catch {}
+      } catch (err) {
+        console.error('Dev Supabase signIn exception:', err);
+      }
 
       // 2. Sync dev profile row into Supabase profiles table if table exists
       const restoredBase = (RESTORED_DB.profiles as any)?.['usr_545648c7-5e38-44fc-adc5-373e0b3e5e18'] || {};
@@ -1211,7 +1240,9 @@ class ApiService {
           diet: devProfile.diet || 'none',
           exclusions: devProfile.exclusions || [],
           last_login: new Date().toISOString()
-        }).catch(() => {});
+        }).catch((err) => {
+          console.error('Dev profile safeUpsert error:', err);
+        });
       }
 
       // 3. Also sync backend session if local Express server is running
@@ -1219,7 +1250,9 @@ class ApiService {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, email, password: trimmedPassword })
-      }).catch(() => {});
+      }).catch((err) => {
+        console.error('Dev /api/auth/login sync error:', err);
+      });
 
       const cached = {
         userId: devUserId,
@@ -1269,17 +1302,18 @@ class ApiService {
     if (!isEmail) {
       const cleanUsername = rawInput.toLowerCase().replace(/^@/, '');
       try {
-        const { data: prof } = await supabase
+        const { data: prof, error: profErr } = await supabase
           .from('profiles')
           .select('email')
           .ilike('username', cleanUsername)
           .maybeSingle();
+        if (profErr) console.error('Login username lookup error:', profErr);
         if (prof?.email) {
           emailToUse = prof.email;
           resolvedUsernameEmail = true;
         }
-      } catch {
-        // RLS or permissions may block anon username lookup
+      } catch (err) {
+        console.error('Login username lookup exception:', err);
       }
     }
 
@@ -1304,6 +1338,7 @@ class ApiService {
         authSucceeded = true;
         authUser = authData.user;
       } else if (authError) {
+        console.error('Supabase signInWithPassword error:', authError);
         lastSupabaseAuthError = authError;
         const msg = (authError.message || '').toLowerCase();
         const code = (authError as any).code || '';
@@ -1315,7 +1350,7 @@ class ApiService {
       if (err.message && err.message.includes('verify your email')) {
         throw err;
       }
-      // Supabase failed, continue to server & local fallback
+      console.error('Supabase signInWithPassword exception:', err);
     }
 
     if (authSucceeded && authUser) {
@@ -1329,11 +1364,13 @@ class ApiService {
             .eq('id', uId)
             .maybeSingle();
           if (pErr) {
+            console.error('Login profiles read error:', pErr);
             profileReadErrored = true;
           } else {
             profileData = p;
           }
-        } catch {
+        } catch (err) {
+          console.error('Login profiles read exception:', err);
           profileReadErrored = true;
         }
       }
@@ -1358,13 +1395,22 @@ class ApiService {
             exclusions: [],
             is_dev: isDevMeta,
             last_login: new Date().toISOString()
-          }).catch(() => {});
+          }).catch((err) => {
+            console.error('Login fallback profile upsert error:', err);
+          });
         } else if (profileData) {
           supabase
             .from('profiles')
             .update({ last_login: new Date().toISOString() })
             .eq('id', uId)
-            .then(() => {}, () => {});
+            .then(
+              ({ error: updErr }) => {
+                if (updErr) console.error('Login last_login update error:', updErr);
+              },
+              (err) => {
+                console.error('Login last_login update rejection:', err);
+              }
+            );
         }
       }
       const restoredBase = isDevMeta
@@ -1499,7 +1545,9 @@ class ApiService {
             if (pJson.profile) srvUser.profile = pJson.profile;
             if (pJson.stats) srvUser.stats = pJson.stats;
           }
-        } catch {}
+        } catch (err) {
+          console.error('Login /api/profile fetch error:', err);
+        }
 
         this.localCache.users[uId] = srvUser;
         saveLocalCache(this.localCache);
@@ -1529,6 +1577,7 @@ class ApiService {
       ) {
         throw fetchErr;
       }
+      console.error('Fallback /api/auth/login error:', fetchErr);
     }
 
     // 4. Fallback: Authenticate against localCache / RESTORED_DB accounts
@@ -1787,13 +1836,14 @@ class ApiService {
         .select('*')
         .eq('id', entryId)
         .maybeSingle();
+      if (error) console.error('getDiary Supabase error:', error);
       if (!error && data && Array.isArray(data.items)) {
         this.localCache.diary[date] = data.items;
         saveLocalCache(this.localCache);
         return { date, items: data.items };
       }
     } catch (err) {
-      // Supabase table may not exist
+      console.error('getDiary Supabase exception:', err);
     }
 
     // Try server /api/diary?date=${date} if logged in
@@ -1810,7 +1860,9 @@ class ApiService {
             return { date, items: srvData.items };
           }
         }
-      } catch {}
+      } catch (err) {
+        console.error('getDiary server fetch error:', err);
+      }
     }
 
     const cached = this.localCache.diary[date] || [];
@@ -1824,6 +1876,7 @@ class ApiService {
         .from('diary_entries')
         .select('*')
         .eq('user_id', userId);
+      if (error) console.error('getAllDiary Supabase error:', error);
       if (!error && data && data.length > 0) {
         const all: FoodItem[] = [];
         data.forEach((d: any) => {
@@ -1833,7 +1886,9 @@ class ApiService {
         });
         return { items: all };
       }
-    } catch {}
+    } catch (err) {
+      console.error('getAllDiary Supabase exception:', err);
+    }
 
     // Try server /api/diary/all
     if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
@@ -1847,7 +1902,9 @@ class ApiService {
             return { items: srvData.items };
           }
         }
-      } catch {}
+      } catch (err) {
+        console.error('getAllDiary server fetch error:', err);
+      }
     }
 
     const all: FoodItem[] = [];
@@ -1893,7 +1950,9 @@ class ApiService {
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.token}` },
           body: JSON.stringify(newItem)
         });
-      } catch {}
+      } catch (err) {
+        console.error('addFood server sync error:', err);
+      }
     }
 
     this.localCache.diary[date] = updated;
@@ -1939,7 +1998,7 @@ class ApiService {
       });
       this.notifySaveStatus('saved');
     } catch (err) {
-      console.warn('Error updating diary entry to Supabase:', err);
+      console.error('Error updating diary entry to Supabase:', err);
       this.notifySaveStatus('error');
     }
 
@@ -1950,7 +2009,9 @@ class ApiService {
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.token}` },
           body: JSON.stringify(updatedItem)
         });
-      } catch {}
+      } catch (err) {
+        console.error('updateFood server sync error:', err);
+      }
     }
 
     this.localCache.diary[targetDate] = updated;
@@ -1985,7 +2046,7 @@ class ApiService {
       });
       this.notifySaveStatus('saved');
     } catch (err) {
-      console.warn('Error deleting food item from Supabase:', err);
+      console.error('Error deleting food item from Supabase:', err);
       this.notifySaveStatus('error');
     }
 
@@ -1995,7 +2056,9 @@ class ApiService {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${this.token}` }
         });
-      } catch {}
+      } catch (err) {
+        console.error('deleteFood server sync error:', err);
+      }
     }
 
     this.localCache.diary[targetDate] = updated;
@@ -2030,6 +2093,7 @@ class ApiService {
           .from('diary_entries')
           .select('date, items')
           .eq('user_id', userId);
+        if (error) console.error('recalculateAndPersistStreak diary fetch error:', error);
         if (!error && Array.isArray(data)) {
           // If Supabase returned rows, treat Supabase + today's cache write as authoritative
           loggedDates.clear();
@@ -2045,7 +2109,9 @@ class ApiService {
             }
           }
         }
-      } catch {}
+      } catch (err) {
+        console.error('recalculateAndPersistStreak diary fetch exception:', err);
+      }
     }
 
     const prevLongest = Number(
@@ -2086,9 +2152,11 @@ class ApiService {
           })
           .eq('id', userId);
         if (error && !/current_streak|longest_streak|last_logged_date|column/i.test(error.message || '')) {
-          console.warn('Streak profile update warning:', error.message);
+          console.error('Streak profile update error:', error.message);
         }
-      } catch {}
+      } catch (err) {
+        console.error('Streak profile update exception:', err);
+      }
     }
 
     return streakResult;
@@ -2103,6 +2171,7 @@ class ApiService {
       const { data, error } = await supabase.functions.invoke('analyze-food-photo', {
         body: { image: base64Image, mimeType }
       });
+      if (error) console.error('analyze-food-photo edge function error:', error);
       if (!error && data && Array.isArray(data.items)) {
         return {
           items: data.items.map((it: any) => ({
@@ -2115,8 +2184,8 @@ class ApiService {
           }))
         };
       }
-    } catch {
-      // Fall through to server-side proxy fallback
+    } catch (err) {
+      console.error('analyze-food-photo edge function exception:', err);
     }
 
     // 2. Fallback: Server-side proxy `/api/analyze-food-photo` (uses server GEMINI_API_KEY, never exposed in client)
@@ -2174,6 +2243,7 @@ class ApiService {
         .select('*')
         .eq('id', entryId)
         .maybeSingle();
+      if (error) console.error('getWater Supabase error:', error);
       if (!error && data) {
         const rawVal = data.glasses ?? 0;
         const glasses = Number(rawVal > 30 ? Math.round(rawVal / 250) : rawVal) || 0;
@@ -2182,7 +2252,9 @@ class ApiService {
         saveLocalCache(this.localCache);
         return { date, glasses, ml };
       }
-    } catch {}
+    } catch (err) {
+      console.error('getWater Supabase exception:', err);
+    }
     const glasses = Number(this.localCache.water[date]) || 0;
     return { date, glasses, ml: glasses * 250 };
   }
@@ -2198,6 +2270,7 @@ class ApiService {
       user_id: userId,
       date,
       glasses,
+      ml: glasses * 250,
       target: 8,
       updated_at: new Date().toISOString()
     };
@@ -2223,12 +2296,15 @@ class ApiService {
         .select('*')
         .eq('id', entryId)
         .maybeSingle();
+      if (error) console.error('getExercise Supabase error:', error);
       if (!error && data && Array.isArray(data.items)) {
         this.localCache.exercise[date] = data.items;
         saveLocalCache(this.localCache);
         return { date, items: data.items };
       }
-    } catch {}
+    } catch (err) {
+      console.error('getExercise Supabase exception:', err);
+    }
     return { date, items: this.localCache.exercise[date] || [] };
   }
 
@@ -2310,6 +2386,7 @@ class ApiService {
         .select('*')
         .eq('user_id', userId)
         .order('date', { ascending: true });
+      if (error) console.error('getWeights Supabase error:', error);
       if (!error && data && data.length > 0) {
         const items: WeightRecord[] = data.map((d: any) => ({
           id: d.id,
@@ -2322,7 +2399,9 @@ class ApiService {
         saveLocalCache(this.localCache);
         return { items };
       }
-    } catch {}
+    } catch (err) {
+      console.error('getWeights Supabase exception:', err);
+    }
 
     // Try server /api/weight
     if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
@@ -2338,7 +2417,9 @@ class ApiService {
             return { items: srvData.items };
           }
         }
-      } catch {}
+      } catch (err) {
+        console.error('getWeights server fetch error:', err);
+      }
     }
 
     return { items: this.localCache.weights[userId] || [] };
@@ -2360,7 +2441,7 @@ class ApiService {
       });
       this.notifySaveStatus('saved');
     } catch (err) {
-      console.warn('Error saving weight entry to Supabase:', err);
+      console.error('Error saving weight entry to Supabase:', err);
       this.notifySaveStatus('error');
     }
 
@@ -2371,7 +2452,9 @@ class ApiService {
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.token}` },
           body: JSON.stringify(newRecord)
         });
-      } catch {}
+      } catch (err) {
+        console.error('addWeight server sync error:', err);
+      }
     }
 
     const list = this.localCache.weights[userId] || [];
@@ -2385,7 +2468,7 @@ class ApiService {
     try {
       await safeDelete('weight_entries', id);
     } catch (err) {
-      console.warn('Error deleting weight entry from Supabase:', err);
+      console.error('Error deleting weight entry from Supabase:', err);
     }
 
     if (this.token && !this.token.startsWith('guest_')) {
@@ -2394,7 +2477,9 @@ class ApiService {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${this.token}` }
         });
-      } catch {}
+      } catch (err) {
+        console.error('deleteWeight server sync error:', err);
+      }
     }
 
     const list = this.localCache.weights[userId] || [];
@@ -2776,6 +2861,7 @@ class ApiService {
         .select('*')
         .eq('user_id', userId)
         .maybeSingle();
+      if (error) console.error('getPlan Supabase error:', error);
       if (!error && data?.plan) {
         const plan = data.plan as WeekPlan;
         if (!isLegacyNonMealDbPlan(plan)) {
@@ -2784,7 +2870,9 @@ class ApiService {
           return { plan };
         }
       }
-    } catch {}
+    } catch (err) {
+      console.error('getPlan Supabase exception:', err);
+    }
 
     if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       try {
@@ -2799,7 +2887,9 @@ class ApiService {
             return { plan: srv.plan };
           }
         }
-      } catch {}
+      } catch (err) {
+        console.error('getPlan server fetch error:', err);
+      }
     }
 
     const cached = this.localCache.plans[userId];
@@ -2864,8 +2954,8 @@ class ApiService {
           }
         }
       }
-    } catch {
-      // Static deployment (e.g. GitHub Pages) or offline backend -> search TheMealDB directly client-side
+    } catch (err) {
+      console.error('generatePlan server fetch fallback error:', err);
     }
 
     const plan = await generateWeekPlanFromMealDb(userId, {
@@ -2894,7 +2984,9 @@ class ApiService {
           Authorization: `Bearer ${this.token}`
         },
         body: JSON.stringify({ plan })
-      }).catch(() => {});
+      }).catch((err) => {
+        console.error('savePlan server sync error:', err);
+      });
     }
     try {
       await safeUpsert('plans', {
@@ -2903,7 +2995,9 @@ class ApiService {
         plan,
         updated_at: new Date().toISOString()
       });
-    } catch {}
+    } catch (err) {
+      console.error('savePlan Supabase upsert error:', err);
+    }
     return { success: true, plan };
   }
 
@@ -3011,11 +3105,13 @@ class ApiService {
             Authorization: `Bearer ${this.token}`
           },
           body: JSON.stringify(updatedProfile)
-        }).catch(() => {});
+        }).catch((err) => {
+          console.error('updateProfile /api/profile sync error:', err);
+        });
       }
       this.notifySaveStatus('saved');
     } catch (err) {
-      console.warn('Profile update notice:', err);
+      console.error('Profile update notice:', err);
       this.notifySaveStatus('error');
     }
 
@@ -3109,6 +3205,7 @@ class ApiService {
         .from('community_posts')
         .select('*')
         .order('created_at', { ascending: false });
+      if (error) console.error('getCommunityPosts Supabase error:', error);
       if (!error && data) {
         const posts: CommunityPost[] = data.map((d: any) => ({
           id: d.id,
@@ -3124,7 +3221,9 @@ class ApiService {
         }));
         return { posts };
       }
-    } catch {}
+    } catch (err) {
+      console.error('getCommunityPosts Supabase exception:', err);
+    }
     return { posts: [] };
   }
 
@@ -3135,6 +3234,7 @@ class ApiService {
         .select('*')
         .eq('id', postId)
         .single();
+      if (error) console.error('getCommunityPostDetail Supabase error:', error);
       if (!error && data) {
         return {
           post: {
@@ -3152,7 +3252,9 @@ class ApiService {
           replies: []
         };
       }
-    } catch {}
+    } catch (err) {
+      console.error('getCommunityPostDetail Supabase exception:', err);
+    }
     return {
       post: { id: postId, userId: 'usr_1', username: 'Alex', text: '', content: '', createdAt: Date.now(), likeCount: 0, likesCount: 0, replyCount: 0 },
       replies: []
@@ -3183,7 +3285,9 @@ class ApiService {
         image_url: imageUrl,
         created_at: new Date().toISOString()
       });
-    } catch {}
+    } catch (err) {
+      console.error('createCommunityPost Supabase error:', err);
+    }
     return { post: newPost };
   }
 
@@ -3305,7 +3409,8 @@ class ApiService {
       } finally {
         clearTimeout(timeoutId);
       }
-    } catch {
+    } catch (err) {
+      console.error('spellcheckVictory fetch error:', err);
       return null;
     }
   }
@@ -3324,8 +3429,8 @@ class ApiService {
       if (res.ok) {
         return await res.json();
       }
-    } catch {
-      // Fallback below
+    } catch (err) {
+      console.error('scanMenu fetch fallback error:', err);
     }
     return {
       dishes: [
@@ -3701,7 +3806,9 @@ class ApiService {
       if (resp.ok) {
         return await resp.json();
       }
-    } catch {}
+    } catch (err) {
+      console.error('devGetRecentErrors fetch error:', err);
+    }
     return { errors: [] };
   }
 
@@ -3718,7 +3825,9 @@ class ApiService {
       if (resp.ok) {
         return await resp.json();
       }
-    } catch {}
+    } catch (err) {
+      console.error('devGetSecurityEvents fetch error:', err);
+    }
     return { events: [], suspiciousPatterns: { flaggedEventIds: [], eventReasons: {}, alerts: [] } };
   }
 
@@ -3771,11 +3880,14 @@ class ApiService {
       const query = isUuid(clean)
         ? supabase.from('profiles').select(PROFILES_COLUMNS).eq('id', clean).maybeSingle()
         : supabase.from('profiles').select(PROFILES_COLUMNS).ilike('username', clean).maybeSingle();
-        const { data: pData } = await query;
+        const { data: pData, error: pErr } = await query;
+        if (pErr) console.error('devInspectAccount profile error:', pErr);
         if (pData) {
           foundUserDoc = { id: pData.id, userId: pData.id, username: pData.username, profile: pData };
         }
-      } catch {}
+      } catch (err) {
+        console.error('devInspectAccount profile exception:', err);
+      }
 
       // 2. LocalCache fallback
       if (!foundUserDoc && this.localCache.users) {
@@ -3803,9 +3915,12 @@ class ApiService {
 
       let diaryDocs: any[] = [];
       try {
-        const { data: dData } = await supabase.from('diary_entries').select('*').eq('user_id', targetUserId);
+        const { data: dData, error: dErr } = await supabase.from('diary_entries').select('*').eq('user_id', targetUserId);
+        if (dErr) console.error('devInspectAccount diary error:', dErr);
         if (dData) diaryDocs = dData;
-      } catch {}
+      } catch (err) {
+        console.error('devInspectAccount diary exception:', err);
+      }
 
       if (diaryDocs.length === 0 && this.localCache.diary && this.token === targetUserId) {
         for (const [dDate, items] of Object.entries(this.localCache.diary)) {
@@ -3817,9 +3932,12 @@ class ApiService {
 
       let weightDocs: any[] = [];
       try {
-        const { data: wData } = await supabase.from('weight_entries').select('*').eq('user_id', targetUserId);
+        const { data: wData, error: wErr } = await supabase.from('weight_entries').select('*').eq('user_id', targetUserId);
+        if (wErr) console.error('devInspectAccount weights error:', wErr);
         if (wData) weightDocs = wData;
-      } catch {}
+      } catch (err) {
+        console.error('devInspectAccount weights exception:', err);
+      }
 
       if (weightDocs.length === 0 && this.localCache.weights && this.localCache.weights[targetUserId]) {
         weightDocs = this.localCache.weights[targetUserId];
@@ -3827,9 +3945,12 @@ class ApiService {
 
       let waterDocs: any[] = [];
       try {
-        const { data: wtData } = await supabase.from('water_entries').select('*').eq('user_id', targetUserId);
+        const { data: wtData, error: wtErr } = await supabase.from('water_entries').select('*').eq('user_id', targetUserId);
+        if (wtErr) console.error('devInspectAccount water error:', wtErr);
         if (wtData) waterDocs = wtData;
-      } catch {}
+      } catch (err) {
+        console.error('devInspectAccount water exception:', err);
+      }
 
       console.log('The full user document object:', foundUserDoc);
       console.log('The diary entries result:', diaryDocs);
@@ -4005,7 +4126,9 @@ class ApiService {
         headers: this.getDevHeaders(),
         body: JSON.stringify({ email: cleanUsername, confirmEmail: cleanUsername })
       });
-    } catch {}
+    } catch (err) {
+      console.error('devDeleteUser backend fetch error:', err);
+    }
 
     if (this.localCache.users) delete this.localCache.users[targetUserId];
     saveLocalCache(this.localCache);
@@ -4021,13 +4144,16 @@ class ApiService {
       if (resp.ok) {
         return await resp.json();
       }
-    } catch {}
+    } catch (err) {
+      console.error('devGetReportedPosts fetch error:', err);
+    }
     return { reports: [] };
   }
 
   async devDeleteCommunityPost(postId: string): Promise<any> {
     try {
-      await supabase.from('community_posts').delete().eq('id', postId);
+      const { error } = await supabase.from('community_posts').delete().eq('id', postId);
+      if (error) console.error('devDeleteCommunityPost Supabase error:', error);
     } catch (err) {
       console.error('Error deleting community post:', err);
     }
@@ -4038,7 +4164,9 @@ class ApiService {
         body: JSON.stringify({ postId })
       });
       if (resp.ok) return await resp.json();
-    } catch {}
+    } catch (err) {
+      console.error('devDeleteCommunityPost backend fetch error:', err);
+    }
     return this.devGetReportedPosts();
   }
 
@@ -4050,17 +4178,22 @@ class ApiService {
         body: JSON.stringify({ reportId })
       });
       if (resp.ok) return await resp.json();
-    } catch {}
+    } catch (err) {
+      console.error('devDismissCommunityReport fetch error:', err);
+    }
     return this.devGetReportedPosts();
   }
 
   async devGetUsers(): Promise<any[]> {
     try {
       const { data, error } = await supabase.from('profiles').select(PROFILES_COLUMNS);
+      if (error) console.error('devGetUsers Supabase error:', error);
       if (!error && Array.isArray(data) && data.length > 0) {
         return data;
       }
-    } catch {}
+    } catch (err) {
+      console.error('devGetUsers Supabase exception:', err);
+    }
 
     // Fallback to localCache + restored users if Supabase profiles table isn't created yet
     const merged: any[] = [];

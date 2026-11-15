@@ -17,7 +17,8 @@ import {
   Check,
   Users,
   Code,
-  Database
+  Database,
+  Activity
 } from 'lucide-react';
 import { useApp } from '../context/AppContext.js';
 import { api } from '../services/api.js';
@@ -27,6 +28,7 @@ interface DevToolsSheetProps {
   isOpen: boolean;
   onClose: () => void;
   userEmail?: string | null;
+  onOpenHealthCheck?: () => void;
 }
 
 function formatSafeTimestamp(value?: any, fallback = 'Not recorded'): string {
@@ -57,7 +59,8 @@ function formatSafeTimestamp(value?: any, fallback = 'Not recorded'): string {
 export const DevToolsSheet: React.FC<DevToolsSheetProps> = ({
   isOpen,
   onClose,
-  userEmail
+  userEmail,
+  onOpenHealthCheck
 }) => {
   const { userId } = useApp();
   const [deleteToast, setDeleteToast] = useState<string | null>(null);
@@ -175,8 +178,8 @@ export const DevToolsSheet: React.FC<DevToolsSheetProps> = ({
     try {
       const res = await api.devGetReportedPosts();
       setReportedPosts(res.reports || []);
-    } catch {
-      // ignore
+    } catch (err) {
+      console.error('DevToolsSheet loadReportedPosts error:', err);
     } finally {
       setIsLoadingReports(false);
     }
@@ -187,11 +190,17 @@ export const DevToolsSheet: React.FC<DevToolsSheetProps> = ({
     setIsLoadingErrors(true);
     try {
       const [secRes, errRes] = await Promise.all([
-        api.devGetSecurityEvents({ search: searchQuery, limit: 25 }).catch(() => ({
-          events: [],
-          suspiciousPatterns: { flaggedEventIds: [], eventReasons: {}, alerts: [] }
-        })),
-        api.devGetRecentErrors().catch(() => ({ errors: [] }))
+        api.devGetSecurityEvents({ search: searchQuery, limit: 25 }).catch((err) => {
+          console.error('devGetSecurityEvents failed:', err);
+          return {
+            events: [],
+            suspiciousPatterns: { flaggedEventIds: [], eventReasons: {}, alerts: [] }
+          };
+        }),
+        api.devGetRecentErrors().catch((err) => {
+          console.error('devGetRecentErrors failed:', err);
+          return { errors: [] };
+        })
       ]);
       setSecurityEvents(secRes.events || []);
       setSecurityAlerts(secRes.suspiciousPatterns?.alerts || []);
@@ -448,15 +457,31 @@ export const DevToolsSheet: React.FC<DevToolsSheetProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close Dev Tools"
-            className="p-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-zinc-100 transition-colors flex items-center gap-1 text-xs font-medium"
-          >
-            <X className="w-4 h-4" />
-            <span>Close</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {onOpenHealthCheck && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenHealthCheck();
+                }}
+                aria-label="Open System Health Check"
+                className="px-2.5 py-2 rounded-xl bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/40 text-teal-300 transition-colors flex items-center gap-1.5 text-xs font-bold"
+              >
+                <Activity className="w-3.5 h-3.5" />
+                <span>Health Check</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Dev Tools"
+              className="p-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-zinc-100 transition-colors flex items-center gap-1 text-xs font-medium"
+            >
+              <X className="w-4 h-4" />
+              <span>Close</span>
+            </button>
+          </div>
         </div>
       </div>
 

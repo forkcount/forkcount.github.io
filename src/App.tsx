@@ -35,6 +35,7 @@ import { DescriptionPage } from './components/DescriptionPage.js';
 import { PrivacyPolicyPage } from './components/PrivacyPolicyPage.js';
 import { TermsOfServicePage } from './components/TermsOfServicePage.js';
 import { ShareWeekPage } from './components/ShareWeekPage.js';
+import { SystemHealthCheckPage } from './components/SystemHealthCheckPage.js';
 import { api } from './services/api.js';
 import { isStandalonePwa } from './services/supabase.js';
 import { trackPageview } from './utils/analytics.js';
@@ -75,6 +76,7 @@ interface MainAppContentProps {
   onOpenCookies: () => void;
   onOpenFaq: () => void;
   onOpenContact: () => void;
+  onOpenHealthCheck: () => void;
   initialTab?: TabType;
   autoOpenAuth?: boolean;
   onAutoOpenAuthHandled?: () => void;
@@ -87,11 +89,13 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
   onOpenCookies,
   onOpenFaq,
   onOpenContact,
+  onOpenHealthCheck,
   initialTab = 'diary',
   autoOpenAuth = false,
   onAutoOpenAuthHandled
 }) => {
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+  const [isUndoingToast, setIsUndoingToast] = useState(false);
   const {
     activeTab: currentTab,
     setActiveTab: setCurrentTab,
@@ -103,6 +107,7 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
     openAuthModal,
     undoToast,
     dismissUndoToast,
+    showErrorToast,
     isOnline,
     offlineQueueCount,
     hasSyncConflict,
@@ -244,6 +249,7 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
           currentTab={currentTab}
           onTabChange={setCurrentTab}
           onOpenDescription={onOpenDescription}
+          onOpenHealthCheck={onOpenHealthCheck}
         />
       </div>
 
@@ -320,6 +326,7 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
                 onOpenDescription={onOpenDescription}
                 onOpenPrivacy={onOpenPrivacy}
                 onOpenTerms={onOpenTerms}
+                onOpenHealthCheck={onOpenHealthCheck}
               />
             </Suspense>
           </RouteErrorBoundary>
@@ -341,14 +348,23 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              disabled={isUndoingToast}
               onClick={async () => {
-                await undoToast.onUndo();
-                dismissUndoToast();
+                setIsUndoingToast(true);
+                try {
+                  await undoToast.onUndo();
+                  dismissUndoToast();
+                } catch (err: any) {
+                  console.error('Undo action failed:', err);
+                  showErrorToast(err?.message || 'Could not undo last action.');
+                } finally {
+                  setIsUndoingToast(false);
+                }
               }}
               aria-label="Undo delete"
-              className="px-3 py-1 bg-teal-500 hover:bg-teal-400 text-zinc-950 font-bold rounded-lg text-xs transition-colors"
+              className="px-3 py-1 bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-zinc-950 font-bold rounded-lg text-xs transition-colors"
             >
-              Undo
+              {isUndoingToast ? 'Undoing...' : 'Undo'}
             </button>
             <button
               type="button"
@@ -427,6 +443,7 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
 type ViewType =
   | 'landing'
   | 'app'
+  | 'healthcheck'
   | 'share'
   | 'privacy'
   | 'terms'
@@ -474,6 +491,7 @@ function resolveViewFromLocation(): ViewType {
 
   // In standalone PWA mode, never redirect to /login or /dashboard URLs
   if (isStandalone) {
+    if (path === '/system-health') return 'healthcheck';
     if (path === '/share' || path.startsWith('/share/')) return 'share';
     if (path === '/privacy' || path === '/cookies') return 'privacy';
     if (path === '/terms') return 'terms';
@@ -512,6 +530,7 @@ function resolveViewFromLocation(): ViewType {
   }
 
   if (path === '/' || path === '/index.html') {
+    if (params.get('view') === 'system-health') return 'healthcheck';
     if (params.get('view') === 'privacy') return 'privacy';
     if (params.get('view') === 'terms') return 'terms';
     if (params.get('view') === 'app' || params.get('resetToken')) return 'app';
@@ -521,6 +540,7 @@ function resolveViewFromLocation(): ViewType {
     }
     return 'landing';
   }
+  if (path === '/system-health') return 'healthcheck';
   if (path === '/app' || path === '/dashboard') return 'app';
   if (path === '/share' || path.startsWith('/share/')) return 'share';
   if (path === '/privacy') return 'privacy';
@@ -611,7 +631,9 @@ export default function App() {
           window.history.replaceState({}, '', '/dashboard');
         }
       }
-    }).catch(() => {});
+    }).catch((err) => {
+      console.error('verifyStoredSessionOnLoad failed:', err);
+    });
 
     const handleDevUnlocked = () => {
       setAutoOpenAuth(false);
@@ -766,12 +788,17 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const handleOpenHealthCheck = () => {
+    setActiveView('healthcheck');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const handleOpenApp = async (action?: 'guest' | 'login' | 'program' | 'demo') => {
     if (action === 'demo') {
       try {
         await api.startDemoMode();
-      } catch {
-        // ignore
+      } catch (err) {
+        console.error('startDemoMode failed:', err);
       }
     }
     if (action === 'login') {
@@ -811,7 +838,9 @@ export default function App() {
 
   const handleDismissStorageBanner = () => {
     setShowStorageBanner(false);
-    api.logCookieConsent();
+    api.logCookieConsent().catch((err) => {
+      console.error('logCookieConsent failed:', err);
+    });
   };
 
   const handleDismissPwaBanner = () => {
@@ -822,9 +851,15 @@ export default function App() {
   const handleTriggerPwaInstall = async () => {
     const promptEvent = deferredPwaPrompt || (window as any).__deferredPwaPrompt;
     if (promptEvent && typeof promptEvent.prompt === 'function') {
-      await promptEvent.prompt();
-      if (promptEvent.userChoice && typeof promptEvent.userChoice.catch === 'function') {
-        await promptEvent.userChoice.catch(() => {});
+      try {
+        await promptEvent.prompt();
+        if (promptEvent.userChoice && typeof promptEvent.userChoice.catch === 'function') {
+          await promptEvent.userChoice.catch((err: any) => {
+            console.error('PWA install userChoice failed:', err);
+          });
+        }
+      } catch (err) {
+        console.error('PWA install prompt failed:', err);
       }
       (window as any).__deferredPwaPrompt = null;
       setDeferredPwaPrompt(null);
@@ -923,6 +958,13 @@ export default function App() {
         </Suspense>
       )}
 
+      {activeView === 'healthcheck' && (
+        <AppProvider key={devSessionKey} initialTab={initialTab}>
+          <SystemHealthCheckPage onBack={() => handleOpenApp('guest')} />
+          <DesktopScrollbar />
+        </AppProvider>
+      )}
+
       {activeView === 'app' && (
         <AppProvider key={devSessionKey} initialTab={initialTab}>
           <MainAppContent
@@ -932,6 +974,7 @@ export default function App() {
             onOpenCookies={handleOpenCookies}
             onOpenFaq={handleOpenFaq}
             onOpenContact={handleOpenContact}
+            onOpenHealthCheck={handleOpenHealthCheck}
             initialTab={initialTab}
             autoOpenAuth={autoOpenAuth}
             onAutoOpenAuthHandled={() => setAutoOpenAuth(false)}

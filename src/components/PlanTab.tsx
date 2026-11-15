@@ -26,7 +26,7 @@ import {
 import type { WeekPlan, PlanDayMeal } from '../types/index.js';
 
 export const PlanTab: React.FC = () => {
-  const { macroTarget, activeDate, profile, updateUserProfile, addFoodItem, addExerciseItem } = useApp();
+  const { macroTarget, activeDate, profile, updateUserProfile, addFoodItem, addExerciseItem, showErrorToast } = useApp();
 
   const [cachedPlan, setCachedPlan] = useState<WeekPlan | null>(null);
   const [declinedPlan, setDeclinedPlan] = useState(false);
@@ -45,6 +45,8 @@ export const PlanTab: React.FC = () => {
 
   const [loggedMealIds, setLoggedMealIds] = useState<Set<string>>(new Set());
   const [loggedWorkoutDays, setLoggedWorkoutDays] = useState<Set<number>>(new Set());
+  const [loggingMealKey, setLoggingMealKey] = useState<string | null>(null);
+  const [loggingWorkoutDay, setLoggingWorkoutDay] = useState<number | null>(null);
   const [swappingMealKey, setSwappingMealKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedRecipeModal, setSelectedRecipeModal] = useState<{
@@ -156,7 +158,9 @@ export const PlanTab: React.FC = () => {
         restrictions.length > 0 ? restrictions : buildProfileRestrictions(profile);
 
       if (effectiveRestrictions.length > 0 || (Array.isArray(profile.restrictions) && profile.restrictions.length > 0)) {
-        updateUserProfile({ restrictions: effectiveRestrictions }).catch(() => {});
+        updateUserProfile({ restrictions: effectiveRestrictions }).catch((prefErr) => {
+          console.error('Failed to sync plan restrictions to profile:', prefErr);
+        });
       }
 
       const res = await api.generatePlan({
@@ -180,7 +184,10 @@ export const PlanTab: React.FC = () => {
       });
       setCachedPlan(res.plan);
     } catch (err: any) {
-      setErrorMsg(err.message || 'Could not generate plan from TheMealDB');
+      console.error('Failed to generate weekly plan:', err);
+      const msg = err?.message || 'Could not generate plan from TheMealDB';
+      setErrorMsg(msg);
+      showErrorToast(msg);
     } finally {
       setIsGenerating(false);
     }
@@ -195,40 +202,58 @@ export const PlanTab: React.FC = () => {
   const todayIndex = getTodayDayIndex();
   const currentDayPlan = cachedPlan?.days?.[todayIndex] || cachedPlan?.days?.[0];
 
-  const handleLogPlanMeal = async (meal: PlanDayMeal, mealIndex: number, dayIdx: number = todayIndex) => {
-    if (meal.noMatchMessage) return;
+  const handleLogPlanMeal = async (meal: PlanDayMeal, mealIndex: number, dayIdx: number = todayIndex): Promise<boolean> => {
+    if (meal.noMatchMessage) return false;
     const key = `${dayIdx}-${mealIndex}-${meal.name}`;
-    if (loggedMealIds.has(key)) return;
+    if (loggedMealIds.has(key) || loggingMealKey === key) return false;
 
-    await addFoodItem({
-      date: activeDate,
-      mealType: meal.mealType,
-      name: `${meal.name}${servingsScale > 1 ? ` (${servingsScale}×)` : ''}`,
-      calories: Math.round(meal.calories * servingsScale),
-      carbs: Math.round(meal.carbs * servingsScale),
-      fat: Math.round(meal.fat * servingsScale),
-      protein: Math.round(meal.protein * servingsScale),
-      serving: `${servingsScale} portion${servingsScale > 1 ? 's' : ''}`,
-      source: 'plan'
-    });
+    setLoggingMealKey(key);
+    try {
+      await addFoodItem({
+        date: activeDate,
+        mealType: meal.mealType,
+        name: `${meal.name}${servingsScale > 1 ? ` (${servingsScale}×)` : ''}`,
+        calories: Math.round(meal.calories * servingsScale),
+        carbs: Math.round(meal.carbs * servingsScale),
+        fat: Math.round(meal.fat * servingsScale),
+        protein: Math.round(meal.protein * servingsScale),
+        serving: `${servingsScale} portion${servingsScale > 1 ? 's' : ''}`,
+        source: 'plan'
+      });
 
-    setLoggedMealIds((prev) => new Set([...prev, key]));
+      setLoggedMealIds((prev) => new Set([...prev, key]));
+      return true;
+    } catch (err: any) {
+      console.error('Failed to log planned meal:', err);
+      showErrorToast(err?.message || `Failed to log ${meal.name}.`);
+      return false;
+    } finally {
+      setLoggingMealKey(null);
+    }
   };
 
   const handleLogPlanWorkout = async (dayIndex: number) => {
     if (!currentDayPlan?.workout || currentDayPlan.workout.isRest) return;
-    if (loggedWorkoutDays.has(dayIndex)) return;
+    if (loggedWorkoutDays.has(dayIndex) || loggingWorkoutDay === dayIndex) return;
 
-    await addExerciseItem({
-      date: activeDate,
-      activityName: currentDayPlan.workout.name,
-      met: 6.0,
-      minutes: 45,
-      caloriesBurned: Math.round(6.0 * (profile.currentWeightKg || 70) * (45 / 60)),
-      intensity: 'Moderate'
-    });
+    setLoggingWorkoutDay(dayIndex);
+    try {
+      await addExerciseItem({
+        date: activeDate,
+        activityName: currentDayPlan.workout.name,
+        met: 6.0,
+        minutes: 45,
+        caloriesBurned: Math.round(6.0 * (profile.currentWeightKg || 70) * (45 / 60)),
+        intensity: 'Moderate'
+      });
 
-    setLoggedWorkoutDays((prev) => new Set([...prev, dayIndex]));
+      setLoggedWorkoutDays((prev) => new Set([...prev, dayIndex]));
+    } catch (err: any) {
+      console.error('Failed to log planned workout:', err);
+      showErrorToast(err?.message || 'Failed to log planned workout.');
+    } finally {
+      setLoggingWorkoutDay(null);
+    }
   };
 
   // #51 Swap a meal — searches TheMealDB for another real recipe matching the slot & dietary filter
@@ -261,8 +286,11 @@ export const PlanTab: React.FC = () => {
       const newPlan = { ...cachedPlan, days: updatedDays };
       setCachedPlan(newPlan);
       await api.savePlan(newPlan);
-    } catch {
-      setErrorMsg('Could not swap recipe from TheMealDB. Check your connection and try again.');
+    } catch (err: any) {
+      console.error('Failed to swap planned meal:', err);
+      const msg = 'Could not swap recipe from TheMealDB. Check your connection and try again.';
+      setErrorMsg(msg);
+      showErrorToast(msg);
     } finally {
       setSwappingMealKey(null);
     }
@@ -1097,8 +1125,8 @@ export const PlanTab: React.FC = () => {
                                 e.stopPropagation();
                                 handleLogPlanMeal(meal, mIdx);
                               }}
-                              disabled={isLogged}
-                              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors ${
+                              disabled={isLogged || loggingMealKey === key}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors disabled:opacity-60 ${
                                 isLogged
                                   ? 'bg-zinc-800 text-teal-400 border border-teal-500/30'
                                   : 'bg-teal-500 hover:bg-teal-400 text-zinc-950 shadow-sm shadow-teal-500/20'
@@ -1109,6 +1137,8 @@ export const PlanTab: React.FC = () => {
                                   <CheckCircle2 className="w-3.5 h-3.5" />
                                   Logged
                                 </>
+                              ) : loggingMealKey === key ? (
+                                <span>Logging...</span>
                               ) : (
                                 <>
                                   <Plus className="w-3.5 h-3.5" />
@@ -1158,14 +1188,18 @@ export const PlanTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => handleLogPlanWorkout(todayIndex)}
-                        disabled={loggedWorkoutDays.has(todayIndex)}
-                        className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors ${
+                        disabled={loggedWorkoutDays.has(todayIndex) || loggingWorkoutDay === todayIndex}
+                        className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors disabled:opacity-60 ${
                           loggedWorkoutDays.has(todayIndex)
                             ? 'bg-zinc-800 text-teal-400'
                             : 'bg-teal-500 hover:bg-teal-400 text-zinc-950'
                         }`}
                       >
-                        {loggedWorkoutDays.has(todayIndex) ? 'Logged' : 'Log Workout'}
+                        {loggedWorkoutDays.has(todayIndex)
+                          ? 'Logged'
+                          : loggingWorkoutDay === todayIndex
+                            ? 'Logging...'
+                            : 'Log Workout'}
                       </button>
                     )}
                   </div>
@@ -1328,8 +1362,11 @@ export const PlanTab: React.FC = () => {
                                       e.stopPropagation();
                                       handleLogPlanMeal(meal, mIdx, dIdx);
                                     }}
-                                    disabled={loggedMealIds.has(`${dIdx}-${mIdx}-${meal.name}`)}
-                                    className={`px-2 py-1 rounded text-[10px] font-semibold flex items-center gap-1 transition-colors ${
+                                    disabled={
+                                      loggedMealIds.has(`${dIdx}-${mIdx}-${meal.name}`) ||
+                                      loggingMealKey === `${dIdx}-${mIdx}-${meal.name}`
+                                    }
+                                    className={`px-2 py-1 rounded text-[10px] font-semibold flex items-center gap-1 transition-colors disabled:opacity-60 ${
                                       loggedMealIds.has(`${dIdx}-${mIdx}-${meal.name}`)
                                         ? 'bg-zinc-800 text-teal-400 border border-teal-500/30'
                                         : 'bg-teal-500 hover:bg-teal-400 text-zinc-950 font-bold'
@@ -1340,6 +1377,8 @@ export const PlanTab: React.FC = () => {
                                         <CheckCircle2 className="w-3 h-3" />
                                         Logged
                                       </>
+                                    ) : loggingMealKey === `${dIdx}-${mIdx}-${meal.name}` ? (
+                                      <span>Logging...</span>
                                     ) : (
                                       <>
                                         <Plus className="w-3 h-3" />
@@ -1570,19 +1609,24 @@ export const PlanTab: React.FC = () => {
             <div className="sticky bottom-0 left-0 right-0 p-3 bg-zinc-900/95 backdrop-blur-md border-t border-zinc-800 shrink-0 z-10 flex items-center gap-2">
               <button
                 type="button"
+                disabled={loggingMealKey !== null}
                 onClick={async () => {
                   const { meal, dayIdx, mealIdx } = selectedRecipeModal;
-                  await handleLogPlanMeal(meal, mealIdx, dayIdx);
-                  setRecipeToast(`Logged "${meal.name}" to ${meal.mealType}!`);
-                  setTimeout(() => {
-                    setRecipeToast(null);
-                    setSelectedRecipeModal(null);
-                  }, 1500);
+                  const ok = await handleLogPlanMeal(meal, mealIdx, dayIdx);
+                  if (ok) {
+                    setRecipeToast(`Logged "${meal.name}" to ${meal.mealType}!`);
+                    setTimeout(() => {
+                      setRecipeToast(null);
+                      setSelectedRecipeModal(null);
+                    }, 1500);
+                  }
                 }}
-                className="w-full py-3 bg-teal-500 hover:bg-teal-400 text-zinc-950 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-colors shadow-lg shadow-teal-500/20"
+                className="w-full py-3 bg-teal-500 hover:bg-teal-400 disabled:opacity-60 text-zinc-950 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-colors shadow-lg shadow-teal-500/20"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Log to {selectedRecipeModal.meal.mealType}</span>
+                <span>
+                  {loggingMealKey ? 'Logging...' : `Log to ${selectedRecipeModal.meal.mealType}`}
+                </span>
               </button>
             </div>
           </div>

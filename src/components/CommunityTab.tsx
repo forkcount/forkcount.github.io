@@ -37,7 +37,7 @@ function formatRelativeTime(timestamp: number): string {
 }
 
 export const CommunityTab: React.FC = () => {
-  const { userId, userEmail, profile, isGuest, openAuthModal } = useApp();
+  const { userId, userEmail, profile, isGuest, openAuthModal, showErrorToast } = useApp();
 
   const [filter, setFilter] = useState<CommunityFilter>('all');
   const [posts, setPosts] = useState<CommunityPost[]>([]);
@@ -75,12 +75,14 @@ export const CommunityTab: React.FC = () => {
         ? res.posts.filter((p): p is CommunityPost => Boolean(p && typeof p === 'object' && p.id))
         : [];
       setPosts(validPosts);
-    } catch {
+    } catch (err: any) {
+      console.error('Failed to load community posts:', err);
       setPosts([]);
+      showErrorToast(err?.message || 'Could not load community posts.');
     } finally {
       setIsLoading(false);
     }
-  }, [filter]);
+  }, [filter, showErrorToast]);
 
   useEffect(() => {
     loadPosts(filter);
@@ -95,8 +97,10 @@ export const CommunityTab: React.FC = () => {
       const res = await api.getCommunityPostDetail(post.id);
       if (res.post) setActivePost(res.post);
       setReplies(res.replies || []);
-    } catch {
+    } catch (err: any) {
+      console.error('Failed to load post detail:', err);
       setReplies([]);
+      showErrorToast(err?.message || 'Could not load post replies.');
     } finally {
       setIsLoadingDetail(false);
     }
@@ -177,7 +181,10 @@ export const CommunityTab: React.FC = () => {
       setNewPostImage(undefined);
       setIsNewPostOpen(false);
     } catch (err: any) {
-      setNewPostError(err?.message || 'Could not publish post.');
+      console.error('Failed to publish community post:', err);
+      const msg = err?.message || 'Could not publish post.';
+      setNewPostError(msg);
+      showErrorToast(msg);
     } finally {
       setIsSubmittingPost(false);
     }
@@ -213,8 +220,9 @@ export const CommunityTab: React.FC = () => {
           prev ? { ...prev, likedByMe: res.liked, likeCount: res.likeCount } : prev
         );
       }
-    } catch {
-      // revert on failure
+    } catch (err: any) {
+      console.error('Failed to toggle like on post:', err);
+      showErrorToast(err?.message || 'Could not update like.');
       loadPosts(filter);
     }
   };
@@ -245,7 +253,10 @@ export const CommunityTab: React.FC = () => {
         )
       );
     } catch (err: any) {
-      setStatusNotice({ type: 'error', text: err?.message || 'Could not post reply.' });
+      console.error('Failed to post reply:', err);
+      const msg = err?.message || 'Could not post reply.';
+      setStatusNotice({ type: 'error', text: msg });
+      showErrorToast(msg);
       setTimeout(() => setStatusNotice(null), 3000);
     } finally {
       setIsSubmittingReply(false);
@@ -262,10 +273,13 @@ export const CommunityTab: React.FC = () => {
       });
       setTimeout(() => setStatusNotice(null), 3000);
     } catch (err: any) {
+      console.error('Failed to report post:', err);
+      const msg = err?.message || 'Could not report post.';
       setStatusNotice({
         type: 'error',
-        text: err?.message || 'Could not report post.'
+        text: msg
       });
+      showErrorToast(msg);
       setTimeout(() => setStatusNotice(null), 3000);
     }
   };
@@ -292,10 +306,13 @@ export const CommunityTab: React.FC = () => {
       });
       setTimeout(() => setStatusNotice(null), 3000);
     } catch (err: any) {
+      console.error('Failed to block user:', err);
+      const msg = err?.message || 'Could not block user.';
       setStatusNotice({
         type: 'error',
-        text: err?.message || 'Could not block user.'
+        text: msg
       });
+      showErrorToast(msg);
       setTimeout(() => setStatusNotice(null), 3000);
     }
   };
@@ -314,8 +331,9 @@ export const CommunityTab: React.FC = () => {
       if (activePost && (activePost.username || '').toLowerCase() === (post.username || '').toLowerCase()) {
         setActivePost((prev) => (prev ? { ...prev, isFollowingAuthor: res.following } : prev));
       }
-    } catch {
-      // ignore
+    } catch (err: any) {
+      console.error('Failed to toggle follow user:', err);
+      showErrorToast(err?.message || 'Could not update follow status.');
     }
   };
 

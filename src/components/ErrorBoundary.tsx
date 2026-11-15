@@ -42,7 +42,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         );
       }
       Promise.all(cleanup)
-        .catch(() => {})
+        .catch((cleanupErr) => {
+          console.error('ErrorBoundary cache/SW cleanup failed:', cleanupErr);
+        })
         .finally(() => {
           window.location.reload();
         });

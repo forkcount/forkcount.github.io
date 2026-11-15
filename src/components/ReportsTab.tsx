@@ -93,6 +93,7 @@ export const ReportsTab: React.FC = () => {
     diaryItems,
     addFoodItem,
     showUndoToast,
+    showErrorToast,
     updateUserProfile
   } = useApp();
 
@@ -120,6 +121,8 @@ export const ReportsTab: React.FC = () => {
   const [recipeToDelete, setRecipeToDelete] = useState<SavedRecipe | null>(null);
   const [templateName, setTemplateName] = useState('');
   const [isSavingTemplate, setIsSavingTemplate] = useState(false);
+  const [isSubmittingTemplate, setIsSubmittingTemplate] = useState(false);
+  const [applyingTemplateId, setApplyingTemplateId] = useState<string | null>(null);
   const [savedSearch, setSavedSearch] = useState('');
   const debouncedSavedSearch = useDebounce(savedSearch, 400);
   const [reflectionSearch, setReflectionSearch] = useState('');
@@ -148,8 +151,9 @@ export const ReportsTab: React.FC = () => {
       setTemplates(tmplRes.templates || []);
       setSavedFoods(savedRes.foods || []);
       setSavedRecipes(recRes.recipes || []);
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      console.error('Failed to load reports data:', e);
+      showErrorToast(e?.message || 'Failed to load reports data.');
     } finally {
       setIsLoadingReports(false);
     }
@@ -469,7 +473,8 @@ export const ReportsTab: React.FC = () => {
           updatedAt: new Date().toISOString()
         })
       );
-    } catch {
+    } catch (err) {
+      console.error('Failed to load weekly insights:', err);
       setWeeklyBullets([]);
       setWeeklyStatusText('No clear pattern this week.');
     } finally {
@@ -505,8 +510,9 @@ export const ReportsTab: React.FC = () => {
   // Meal Templates actions
   const handleSaveCurrentAsTemplate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!templateName.trim()) return;
+    if (!templateName.trim() || isSubmittingTemplate) return;
 
+    setIsSubmittingTemplate(true);
     try {
       const tmpl = await api.saveTemplate(templateName.trim(), activeDate);
       setTemplates(prev => [...prev, tmpl]);
@@ -515,35 +521,61 @@ export const ReportsTab: React.FC = () => {
       setNotification(`Saved "${tmpl.name}" as meal template!`);
       setTimeout(() => setNotification(null), 3000);
     } catch (e: any) {
-      setNotification(e.message || 'Failed to save template');
+      console.error('Failed to save template:', e);
+      const msg = e?.message || 'Failed to save template';
+      setNotification(msg);
+      showErrorToast(msg);
       setTimeout(() => setNotification(null), 3000);
+    } finally {
+      setIsSubmittingTemplate(false);
     }
   };
 
   const handleApplyTemplate = async (templateId: string) => {
+    if (applyingTemplateId) return;
+    setApplyingTemplateId(templateId);
     try {
       const res = await api.applyTemplate(templateId, activeDate);
       setNotification(`Applied template (${res.count} meals loaded into today)!`);
       setTimeout(() => setNotification(null), 3000);
       loadReportsData();
     } catch (e: any) {
-      setNotification(e.message || 'Failed to apply template');
+      console.error('Failed to apply template:', e);
+      const msg = e?.message || 'Failed to apply template';
+      setNotification(msg);
+      showErrorToast(msg);
       setTimeout(() => setNotification(null), 3000);
+    } finally {
+      setApplyingTemplateId(null);
     }
   };
 
   const handleDeleteTemplateConfirmed = async (tmpl: MealTemplate) => {
+    const prevTemplates = templates;
     setTemplates(prev => prev.filter(t => t.id !== tmpl.id));
-    await api.deleteTemplate(tmpl.id);
-    showUndoToast(`Deleted template "${tmpl.name}"`, async () => {
-      const restored = await api.restoreTemplate(tmpl);
-      setTemplates(prev => [...prev, restored]);
-    });
+    try {
+      await api.deleteTemplate(tmpl.id);
+      showUndoToast(`Deleted template "${tmpl.name}"`, async () => {
+        const restored = await api.restoreTemplate(tmpl);
+        setTemplates(prev => [...prev, restored]);
+      });
+    } catch (e: any) {
+      console.error('Failed to delete template:', e);
+      setTemplates(prevTemplates);
+      showErrorToast(e?.message || 'Failed to delete meal template.');
+    }
   };
 
   const handleDeleteSavedFood = async (id: string) => {
-    await api.deleteSavedFood(id);
+    const prevFoods = savedFoods;
     setSavedFoods(prev => prev.filter(f => f.id !== id));
+    try {
+      await api.deleteSavedFood(id);
+    } catch (e: any) {
+      console.error('Failed to delete saved food:', e);
+      setSavedFoods(prevFoods);
+      showErrorToast(e?.message || 'Failed to delete saved food.');
+    }
   };
 
   const filteredSavedFoods = savedFoods.filter(f =>
@@ -605,7 +637,10 @@ export const ReportsTab: React.FC = () => {
       setNotification('Downloaded forkcount-week.png!');
       setTimeout(() => setNotification(null), 3000);
     } catch (err: any) {
-      setNotification(err?.message || 'Failed to export weekly image.');
+      console.error('Failed to export weekly image:', err);
+      const msg = err?.message || 'Failed to export weekly image.';
+      setNotification(msg);
+      showErrorToast(msg);
       setTimeout(() => setNotification(null), 3000);
     } finally {
       setIsGeneratingSharePng(false);
@@ -1694,9 +1729,10 @@ export const ReportsTab: React.FC = () => {
               />
               <button
                 type="submit"
-                className="px-3 py-1.5 bg-teal-500 hover:bg-teal-400 text-zinc-950 font-semibold text-xs rounded-lg transition-colors"
+                disabled={isSubmittingTemplate || !templateName.trim()}
+                className="px-3 py-1.5 bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-zinc-950 font-semibold text-xs rounded-lg transition-colors"
               >
-                Save
+                {isSubmittingTemplate ? 'Saving...' : 'Save'}
               </button>
             </div>
           </form>
@@ -1737,9 +1773,10 @@ export const ReportsTab: React.FC = () => {
                   <div className="flex items-center gap-2">
                     <button
                       onClick={() => handleApplyTemplate(t.id)}
-                      className="px-2.5 py-1 bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 rounded-lg text-xs font-medium transition-colors"
+                      disabled={applyingTemplateId === t.id}
+                      className="px-2.5 py-1 bg-teal-500/20 hover:bg-teal-500/30 disabled:opacity-50 text-teal-300 rounded-lg text-xs font-medium transition-colors"
                     >
-                      Apply to {activeDate}
+                      {applyingTemplateId === t.id ? 'Applying...' : `Apply to ${activeDate}`}
                     </button>
                     <button
                       onClick={() => setTemplateToDelete(t)}
@@ -1984,9 +2021,16 @@ export const ReportsTab: React.FC = () => {
         onClose={() => setRecipeToDelete(null)}
         onConfirm={async () => {
           if (!recipeToDelete) return;
+          const prevRecipes = savedRecipes;
           const id = recipeToDelete.id;
           setSavedRecipes(prev => prev.filter(r => r.id !== id));
-          await api.deleteSavedRecipe(id);
+          try {
+            await api.deleteSavedRecipe(id);
+          } catch (e: any) {
+            console.error('Failed to delete saved recipe:', e);
+            setSavedRecipes(prevRecipes);
+            showErrorToast(e?.message || 'Failed to delete saved recipe.');
+          }
         }}
       />
     </div>

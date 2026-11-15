@@ -483,10 +483,11 @@ export async function createAndSendPasswordResetEmail(
   const email = rawEmail.toLowerCase().trim();
   const now = Date.now();
   const token = crypto.randomBytes(24).toString('hex');
-  const baseUrl = (process.env.APP_URL || appOrigin || 'http://localhost:3000').replace(/\/+$/, '');
+  const candidateOrigin = appOrigin && !appOrigin.includes('localhost') ? appOrigin : '';
+  const baseUrl = (process.env.APP_URL || candidateOrigin || 'https://forkcount.github.io').replace(/\/+$/, '');
   const resetLink = `${baseUrl}/?resetToken=${encodeURIComponent(token)}&email=${encodeURIComponent(email)}`;
 
-  const text = `Reset your ForkCount password using this link:\n\n${resetLink}\n\nThis link expires in 1 hour.`;
+  const text = `Reset your ForkCount password using this link:\n\nIf the button doesn't work, copy and paste this link: ${resetLink}\n\nThis link expires in 1 hour.`;
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 420px; margin: 0 auto; padding: 24px; background-color: #09090b; color: #f4f4f5; border-radius: 16px; border: 1px solid #27272a;">
       <p style="font-size: 14px; color: #a1a1aa; margin: 0 0 16px 0;">Reset your ForkCount password</p>
@@ -495,7 +496,7 @@ export async function createAndSendPasswordResetEmail(
           Reset password
         </a>
       </div>
-      <p style="font-size: 12px; color: #a1a1aa; word-break: break-all; margin: 0 0 12px 0;">${resetLink}</p>
+      <p style="font-size: 12px; color: #a1a1aa; word-break: break-all; margin: 0 0 12px 0;">If the button doesn't work, copy and paste this link: ${resetLink}</p>
       <p style="font-size: 13px; color: #a1a1aa; margin: 0;">This link expires in 1 hour.</p>
     </div>
   `.trim();

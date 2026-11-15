@@ -27,9 +27,15 @@ interface NavigationProps {
   currentTab: TabType;
   onTabChange: (tab: TabType) => void;
   onOpenDescription?: () => void;
+  onOpenHealthCheck?: () => void;
 }
 
-export const Navigation: React.FC<NavigationProps> = ({ currentTab, onTabChange, onOpenDescription }) => {
+export const Navigation: React.FC<NavigationProps> = ({
+  currentTab,
+  onTabChange,
+  onOpenDescription,
+  onOpenHealthCheck
+}) => {
   const {
     activeDate,
     setActiveDate,
@@ -44,16 +50,29 @@ export const Navigation: React.FC<NavigationProps> = ({ currentTab, onTabChange,
     isSyncing,
     saveStatus,
     language,
-    updateUserProfile
+    updateUserProfile,
+    showErrorToast
   } = useApp();
 
   const theme = profile?.themeMode || 'dark';
+  const [isTogglingTheme, setIsTogglingTheme] = useState(false);
   const toggleTheme = async () => {
+    if (isTogglingTheme) return;
+    setIsTogglingTheme(true);
     const next = theme === 'dark' ? 'light' : 'dark';
     try {
-      localStorage.setItem('forkcount_theme_mode', next);
-    } catch {}
-    await updateUserProfile({ themeMode: next });
+      try {
+        localStorage.setItem('forkcount_theme_mode', next);
+      } catch (storageErr) {
+        console.error('Theme localStorage save error:', storageErr);
+      }
+      await updateUserProfile({ themeMode: next });
+    } catch (err: any) {
+      console.error('Theme toggle error:', err);
+      showErrorToast(err?.message || 'Could not save theme preference.');
+    } finally {
+      setIsTogglingTheme(false);
+    }
   };
 
   const [isDevToolsOpen, setIsDevToolsOpen] = useState(false);
@@ -223,10 +242,11 @@ export const Navigation: React.FC<NavigationProps> = ({ currentTab, onTabChange,
 
             <button
               type="button"
+              disabled={isTogglingTheme}
               onClick={toggleTheme}
               aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
               title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-400 hover:text-zinc-100 transition-colors cursor-pointer"
+              className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 border border-zinc-800 text-zinc-400 hover:text-zinc-100 transition-colors cursor-pointer"
             >
               {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             </button>
@@ -252,6 +272,7 @@ export const Navigation: React.FC<NavigationProps> = ({ currentTab, onTabChange,
           isOpen={isDevToolsOpen}
           onClose={() => setIsDevToolsOpen(false)}
           userEmail={userEmail}
+          onOpenHealthCheck={onOpenHealthCheck}
         />
       )}
 

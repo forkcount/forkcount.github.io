@@ -179,7 +179,14 @@ import {
 dotenv.config({ path: ['.env.local', '.env'], quiet: true });
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const portFlagIndex = process.argv.indexOf('--port');
+const cliPort =
+  portFlagIndex !== -1 && process.argv[portFlagIndex + 1]
+    ? Number(process.argv[portFlagIndex + 1])
+    : NaN;
+const PORT =
+  Number(process.env.PORT) ||
+  (!Number.isNaN(cliPort) && cliPort > 0 ? cliPort : 3000);
 
 // Remove X-Powered-By header
 app.disable('x-powered-by');
@@ -200,10 +207,13 @@ app.use(
           "https://apis.google.com",
           "https://generativelanguage.googleapis.com"
         ],
+        scriptSrcAttr: ["'unsafe-inline'"],
         connectSrc: [
           "'self'",
           "ws:",
           "wss:",
+          "https://*.run.app",
+          "wss://*.run.app",
           "https://*.supabase.co",
           "wss://*.supabase.co",
           "https://*.firebaseio.com",
@@ -221,6 +231,8 @@ app.use(
       }
     },
     crossOriginEmbedderPolicy: false,
+    crossOriginOpenerPolicy: false,
+    originAgentCluster: false,
     crossOriginResourcePolicy: { policy: "cross-origin" },
     frameguard: false
   })
@@ -3057,6 +3069,148 @@ app.post('/api/usda/fdc-search', async (req, res) => {
   res.json(result);
 });
 
+app.post('/api/food/search-web', async (req, res) => {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(`food_web_search:${ip}`, 30, 60_000)) {
+    res.status(429).json({ error: 'rate_limit' });
+    return;
+  }
+
+  const { query, quantity, foodName } = req.body || {};
+  const effectiveFoodName = String(foodName || query || '').trim();
+  const effectiveQuantity = String(quantity || '100g').trim();
+  const cacheKey = String(query || `${effectiveQuantity} ${effectiveFoodName}`).trim().toLowerCase();
+
+  if (!effectiveFoodName) {
+    res.status(400).json({ error: 'missing_query' });
+    return;
+  }
+
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const supabaseUrl = process.env.VITE_SUPABASE_URL || 'https://pyiljwilbxgkrkynmejg.supabase.co';
+
+  // 1. Check food_cache if Supabase is reachable
+  if (serviceKey && supabaseUrl) {
+    try {
+      const { createClient } = await import('@supabase/supabase-js');
+      const sb = createClient(supabaseUrl, serviceKey.trim(), {
+        auth: { autoRefreshToken: false, persistSession: false }
+      });
+      const { data: cached, error: cacheErr } = await sb
+        .from('food_cache')
+        .select('result, created_at')
+        .eq('query', cacheKey)
+        .maybeSingle();
+
+      if (!cacheErr && cached?.result && cached?.created_at) {
+        const ageMs = Date.now() - new Date(cached.created_at).getTime();
+        const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+        if (ageMs < SEVEN_DAYS_MS) {
+          res.json(cached.result);
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn('Server fallback food_cache check warning:', err);
+    }
+  }
+
+  const geminiApiKey = process.env.GEMINI_API_KEY;
+  if (!geminiApiKey) {
+    res.status(500).json({ error: 'missing_gemini_api_key' });
+    return;
+  }
+
+  try {
+    const { GoogleGenAI } = await import('@google/genai');
+    const ai = new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+    });
+
+    const promptText = `Search the web for the nutrition facts of ${effectiveQuantity} of ${effectiveFoodName}. Prefer USDA, FatSecret, Nutritionix, MyFitnessPal. If from a recipe blog, note the portion is an estimate. Return ONLY JSON: {name, kcal, protein, carbs, fat, source_url, source_name, confidence: high|medium|low}`;
+
+    const geminiRes = await ai.models.generateContent({
+      model: 'gemini-2.0-flash',
+      contents: promptText,
+      config: {
+        tools: [{ googleSearch: {} }]
+      }
+    });
+
+    const rawText = geminiRes.text || '';
+    const groundingChunks = geminiRes.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+    const webChunks = groundingChunks
+      .map((c: any) => c?.web)
+      .filter((w: any) => Boolean(w && w.uri));
+
+    let parsed: any = {};
+    const stripped = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    try {
+      parsed = JSON.parse(stripped);
+    } catch {
+      const match = stripped.match(/\{[\s\S]*\}/);
+      if (match) {
+        try {
+          parsed = JSON.parse(match[0]);
+        } catch {}
+      }
+    }
+
+    const sourceUrl = String(parsed.source_url || webChunks[0]?.uri || '').trim();
+    let hostname = '';
+    try {
+      hostname = new URL(sourceUrl.startsWith('http') ? sourceUrl : `https://${sourceUrl}`).hostname.toLowerCase();
+    } catch {}
+
+    const highDomains = ['usda.gov', 'fatsecret.com', 'nutritionix.com', 'myfitnesspal.com', 'nhs.uk', 'cdc.gov'];
+    const mediumDomains = ['allrecipes.com', 'bbcgoodfood.com', 'seriouseats.com', 'foodnetwork.com'];
+
+    let confidence: 'high' | 'medium' | 'low' = 'low';
+    if (highDomains.some((d) => hostname === d || hostname.endsWith('.' + d))) {
+      confidence = 'high';
+    } else if (mediumDomains.some((d) => hostname === d || hostname.endsWith('.' + d))) {
+      confidence = 'medium';
+    }
+
+    let sourceName = String(parsed.source_name || webChunks[0]?.title || '').trim();
+    if (!sourceName && hostname) {
+      sourceName = hostname.replace(/^www\./i, '');
+    }
+
+    const result = {
+      name: String(parsed.name || effectiveFoodName).trim(),
+      kcal: Math.max(0, Math.round(Number(parsed.kcal ?? parsed.calories ?? 0) || 0)),
+      protein: Math.max(0, Math.round((Number(parsed.protein ?? 0) || 0) * 10) / 10),
+      carbs: Math.max(0, Math.round((Number(parsed.carbs ?? parsed.carbohydrates ?? 0) || 0) * 10) / 10),
+      fat: Math.max(0, Math.round((Number(parsed.fat ?? 0) || 0) * 10) / 10),
+      source_url: sourceUrl,
+      source_name: sourceName || 'Web Search',
+      confidence
+    };
+
+    if (serviceKey && supabaseUrl) {
+      try {
+        const { createClient } = await import('@supabase/supabase-js');
+        const sb = createClient(supabaseUrl, serviceKey.trim(), {
+          auth: { autoRefreshToken: false, persistSession: false }
+        });
+        await sb.from('food_cache').upsert(
+          { query: cacheKey, result, created_at: new Date().toISOString() },
+          { onConflict: 'query' }
+        );
+      } catch (err) {
+        console.warn('Server fallback food_cache write warning:', err);
+      }
+    }
+
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Web food search error' });
+  }
+});
+
+
 app.post('/api/auth/sync-signup-profile', async (req, res) => {
   const { id, username, email, name } = req.body || {};
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -3205,21 +3359,37 @@ async function syncSupabaseDevAccountIfConfigured() {
 }
 
 async function startServer() {
-  try {
-    fixDuplicateHouseflyAccounts();
-    await syncSupabaseDevAccountIfConfigured();
-  } catch (err) {
-    console.error('Failed to run startup account checks:', err);
-  }
-
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      base: '/',
-      server: { middlewareMode: true },
-      appType: 'spa'
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        base: '/',
+        server: {
+          middlewareMode: true,
+          hmr: !hmrDisabled,
+          ws: hmrDisabled ? false : undefined
+        },
+        appType: 'spa'
+      })
+    );
+
+    let viteInstance: Awaited<typeof vitePromise> | null = null;
+    vitePromise
+      .then((v) => {
+        viteInstance = v;
+      })
+      .catch((err) => {
+        console.error('Failed to initialize Vite dev server:', err);
+      });
+
+    app.use(async (req, res, next) => {
+      try {
+        const vite = viteInstance || (await vitePromise);
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
     });
-    app.use(vite.middlewares);
   } else {
     // #16 Cache static assets with long expiry headers
     app.use(
@@ -3242,6 +3412,16 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Caloriq server listening on http://0.0.0.0:${PORT}`);
+    setImmediate(() => {
+      try {
+        fixDuplicateHouseflyAccounts();
+      } catch (err) {
+        console.error('Failed to run local startup account check:', err);
+      }
+      syncSupabaseDevAccountIfConfigured().catch((err) => {
+        console.error('Failed to run Supabase startup account check:', err);
+      });
+    });
   });
 }
 

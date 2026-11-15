@@ -87,7 +87,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
             // frame scan miss — normal while aiming camera
           }
         );
-      } catch {
+      } catch (err) {
+        console.error('Barcode camera start failed:', err);
         if (!cancelled) {
           setCameraError('Camera access unavailable on this device. Enter a barcode number below.');
         }

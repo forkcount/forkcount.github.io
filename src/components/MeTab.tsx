@@ -113,15 +113,18 @@ interface MeTabProps {
   onOpenDescription?: () => void;
   onOpenPrivacy?: () => void;
   onOpenTerms?: () => void;
+  onOpenHealthCheck?: () => void;
 }
 
 export const MeTab: React.FC<MeTabProps> = ({
   onOpenDescription,
   onOpenPrivacy,
-  onOpenTerms
+  onOpenTerms,
+  onOpenHealthCheck
 }) => {
   const {
     userId,
+    isDev,
     profile,
     updateUserProfile,
     weights,
@@ -141,29 +144,19 @@ export const MeTab: React.FC<MeTabProps> = ({
     allExercises,
     waterGlasses,
     signOutUser,
-    userEmail
+    userEmail,
+    showErrorToast
   } = useApp();
 
   const handleSignOut = async () => {
     try {
       await signOutUser();
-    } catch (err) {
+      if (!isStandalonePwa() && onOpenDescription) {
+        onOpenDescription();
+      }
+    } catch (err: any) {
       console.error('Sign out error:', err);
-    } finally {
-      try {
-        api.logout();
-      } catch (e) {
-        console.error('api.logout error:', e);
-      }
-      if (!isStandalonePwa()) {
-        if (onOpenDescription) {
-          onOpenDescription();
-        }
-        if (typeof window !== 'undefined') {
-          window.history.pushState({}, '', '/');
-          window.dispatchEvent(new PopStateEvent('popstate'));
-        }
-      }
+      showErrorToast(err?.message || 'Sign out failed.');
     }
   };
 
@@ -271,7 +264,9 @@ export const MeTab: React.FC<MeTabProps> = ({
 
   const isDevAccount =
     !isGuest &&
-    (userId === 'usr_dev_housefly' ||
+    (Boolean(isDev) ||
+      Boolean(profile?.isDev) ||
+      userId === 'usr_dev_housefly' ||
       userId === 'usr_545648c7-5e38-44fc-adc5-373e0b3e5e18' ||
       activeUsername.toLowerCase() === 'housefly');
 
@@ -315,12 +310,19 @@ export const MeTab: React.FC<MeTabProps> = ({
   const [usernameChangeCurrentPwd, setUsernameChangeCurrentPwd] = useState('');
   const [usernameChangeNewUsername, setUsernameChangeNewUsername] = useState('');
   const [usernameChangeStatus, setUsernameChangeStatus] = useState<string | null>(null);
+  const [isUpdatingUsername, setIsUpdatingUsername] = useState(false);
 
   // #56 Password change flow state
   const [showPasswordChange, setShowPasswordChange] = useState(false);
   const [currentPasswordInput, setCurrentPasswordInput] = useState('');
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [passwordChangeStatus, setPasswordChangeStatus] = useState<string | null>(null);
+  const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
+  const [isExportingData, setIsExportingData] = useState(false);
+  const [isFreezingStreak, setIsFreezingStreak] = useState(false);
+  const [isSavingWhy, setIsSavingWhy] = useState(false);
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
+  const [isRevokingAllSessions, setIsRevokingAllSessions] = useState(false);
 
   // #62 Report a bug state
   const [bugDescription, setBugDescription] = useState('');
@@ -367,7 +369,11 @@ export const MeTab: React.FC<MeTabProps> = ({
 
   useEffect(() => {
     if (!isGuest) {
-      api.getSessions().then((res) => setSessionsList(res.sessions || [])).catch(() => {});
+      api.getSessions()
+        .then((res) => setSessionsList(res.sessions || []))
+        .catch((err) => {
+          console.error('MeTab getSessions error:', err);
+        });
     }
   }, [isGuest]);
 
@@ -399,10 +405,19 @@ export const MeTab: React.FC<MeTabProps> = ({
   const projectedGoalDate = projectedGoalDetails.dateText;
 
   const handleSaveWhy = async () => {
-    await updateUserProfile({ pinnedWhy: whyText.trim() });
-    setIsEditingWhy(false);
-    setSaveStatus('Saved your "Why I started" statement.');
-    setTimeout(() => setSaveStatus(null), 2500);
+    if (isSavingWhy) return;
+    setIsSavingWhy(true);
+    try {
+      await updateUserProfile({ pinnedWhy: whyText.trim() });
+      setIsEditingWhy(false);
+      setSaveStatus('Saved your "Why I started" statement.');
+      setTimeout(() => setSaveStatus(null), 2500);
+    } catch (err: any) {
+      console.error('handleSaveWhy error:', err);
+      showErrorToast(err?.message || 'Could not save your statement.');
+    } finally {
+      setIsSavingWhy(false);
+    }
   };
 
   // #6 Streak freeze logic (one "protect a missed day" per month)
@@ -411,12 +426,20 @@ export const MeTab: React.FC<MeTabProps> = ({
   const usedThisMonth = freezesUsed.find(d => d.startsWith(currentMonthPrefix));
 
   const handleUseStreakFreeze = async () => {
-    if (usedThisMonth) return;
-    const yStr = addDaysLocal(new Date(), -1);
-    const nextFreezes = [...freezesUsed, yStr];
-    await updateUserProfile({ streakFreezesUsed: nextFreezes });
-    setSaveStatus(`Streak freeze activated for ${yStr}`);
-    setTimeout(() => setSaveStatus(null), 3000);
+    if (usedThisMonth || isFreezingStreak) return;
+    setIsFreezingStreak(true);
+    try {
+      const yStr = addDaysLocal(new Date(), -1);
+      const nextFreezes = [...freezesUsed, yStr];
+      await updateUserProfile({ streakFreezesUsed: nextFreezes });
+      setSaveStatus(`Streak freeze activated for ${yStr}`);
+      setTimeout(() => setSaveStatus(null), 3000);
+    } catch (err: any) {
+      console.error('handleUseStreakFreeze error:', err);
+      showErrorToast(err?.message || 'Failed to activate streak freeze.');
+    } finally {
+      setIsFreezingStreak(false);
+    }
   };
 
   // #55 Theme mode toggle (dark | light | auto)
@@ -599,9 +622,14 @@ export const MeTab: React.FC<MeTabProps> = ({
         victoryOriginalBeforeAiRef.current
       );
     }
-    resetVictorySpellcheckState();
-    setNewVictory('');
-    await addVictoryItem(finalText);
+    try {
+      await addVictoryItem(finalText);
+      resetVictorySpellcheckState();
+      setNewVictory('');
+    } catch (err: any) {
+      console.error('handleAddVictory error:', err);
+      showErrorToast(err?.message || 'Failed to save victory.');
+    }
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -660,9 +688,15 @@ export const MeTab: React.FC<MeTabProps> = ({
       targetCalories: nextTargetCalories
     };
     setFormData(payload);
-    await updateUserProfile(payload);
-    setSaveStatus('Profile and macro targets updated successfully!');
-    setTimeout(() => setSaveStatus(null), 3000);
+    try {
+      await updateUserProfile(payload);
+      setSaveStatus('Profile and macro targets updated successfully!');
+      setTimeout(() => setSaveStatus(null), 3000);
+    } catch (err: any) {
+      console.error('handleSaveProfile error:', err);
+      setProfileError(err?.message || 'Failed to save profile.');
+      showErrorToast(err?.message || 'Failed to save profile.');
+    }
   };
 
   const handleAddWeight = async (e: React.FormEvent) => {
@@ -683,17 +717,33 @@ export const MeTab: React.FC<MeTabProps> = ({
     if (!w || w <= 0) return;
 
     const weightInKg = formData.unitSystem === 'imperial' ? Math.round((w / 2.20462) * 10) / 10 : w;
-    await addWeightLog(weightInKg, weightDate);
-    setNewWeight('');
+    try {
+      await addWeightLog(weightInKg, weightDate);
+      setNewWeight('');
+    } catch (err: any) {
+      console.error('handleAddWeight error:', err);
+      setWeightError(err?.message || 'Could not log weight.');
+      showErrorToast(err?.message || 'Could not log weight.');
+    }
   };
 
   const handleExportData = async () => {
-    if (isGuest) return;
+    if (isGuest || isExportingData) return;
+    setIsExportingData(true);
     try {
       const [allRes, savedRes, tmplRes] = await Promise.all([
-        api.getAllDiary().catch(() => ({ items: allDiaryItems })),
-        api.getSavedFoods().catch(() => ({ foods: [] })),
-        api.getTemplates().catch(() => ({ templates: [] }))
+        api.getAllDiary().catch((err) => {
+          console.error('Export getAllDiary error:', err);
+          return { items: allDiaryItems };
+        }),
+        api.getSavedFoods().catch((err) => {
+          console.error('Export getSavedFoods error:', err);
+          return { foods: [] };
+        }),
+        api.getTemplates().catch((err) => {
+          console.error('Export getTemplates error:', err);
+          return { templates: [] };
+        })
       ]);
 
       const diaryByDate: Record<string, any[]> = {};
@@ -705,8 +755,8 @@ export const MeTab: React.FC<MeTabProps> = ({
       let serverExport: any = {};
       try {
         serverExport = await api.exportData();
-      } catch {
-        // ignore
+      } catch (err) {
+        console.error('Export api.exportData error:', err);
       }
 
       const cleanExport = {
@@ -731,8 +781,11 @@ export const MeTab: React.FC<MeTabProps> = ({
       a.download = `forkcount-export-${todayStr}.json`;
       a.click();
       URL.revokeObjectURL(url);
-    } catch {
-      // ignore
+    } catch (err: any) {
+      console.error('handleExportData error:', err);
+      showErrorToast(err?.message || 'Failed to export data.');
+    } finally {
+      setIsExportingData(false);
     }
   };
 
@@ -814,19 +867,31 @@ export const MeTab: React.FC<MeTabProps> = ({
       return;
     }
     const nextXp = (safeProfile.xp || stats.xp || 0) + 500;
-    await updateUserProfile({
-      xp: nextXp,
-      referralCode: myReferralCode,
-      usedReferrals: [...used, code]
-    });
-    setFriendCodeInput('');
-    setReferralMsg('Referral applied. You and your friend both earned +500 XP.');
+    try {
+      await updateUserProfile({
+        xp: nextXp,
+        referralCode: myReferralCode,
+        usedReferrals: [...used, code]
+      });
+      setFriendCodeInput('');
+      setReferralMsg('Referral applied. You and your friend both earned +500 XP.');
+    } catch (err: any) {
+      console.error('handleRedeemReferral error:', err);
+      showErrorToast(err?.message || 'Could not redeem referral code.');
+    }
   };
 
   const handleConfirmClear = async () => {
-    await api.clearAllData();
-    setShowClearConfirm(false);
-    window.location.reload();
+    try {
+      await api.clearAllData();
+      setShowClearConfirm(false);
+      await refreshDayData();
+      setSaveStatus('All local tracking data cleared.');
+      setTimeout(() => setSaveStatus(null), 3000);
+    } catch (err: any) {
+      console.error('handleConfirmClear error:', err);
+      showErrorToast(err?.message || 'Failed to clear tracking data.');
+    }
   };
 
   // Weight Trend Line (SVG)
@@ -1257,6 +1322,9 @@ export const MeTab: React.FC<MeTabProps> = ({
                         setIsEditingTarget(false);
                         setTargetSaveSuccess(true);
                         setTimeout(() => setTargetSaveSuccess(false), 3000);
+                      } catch (err: any) {
+                        console.error('Target save failed:', err);
+                        showErrorToast(err?.message || 'Could not save daily calorie target.');
                       } finally {
                         setIsSavingTarget(false);
                       }
@@ -1325,6 +1393,7 @@ export const MeTab: React.FC<MeTabProps> = ({
                   <div className="space-y-2 pt-1">
                     <button
                       type="button"
+                      disabled={isSavingTarget}
                       onClick={async () => {
                         const safeTarget = bmrWarningData.bmrKcal;
                         setIsSavingTarget(true);
@@ -1336,14 +1405,17 @@ export const MeTab: React.FC<MeTabProps> = ({
                           setIsEditingTarget(false);
                           setTargetSaveSuccess(true);
                           setTimeout(() => setTargetSaveSuccess(false), 3000);
+                        } catch (err: any) {
+                          console.error('Safe BMR target save failed:', err);
+                          showErrorToast(err?.message || 'Failed to save target.');
                         } finally {
                           setIsSavingTarget(false);
                         }
                       }}
-                      className="w-full py-2.5 px-3 rounded-xl bg-teal-500 hover:bg-teal-400 text-zinc-950 text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-lg shadow-teal-500/20"
+                      className="w-full py-2.5 px-3 rounded-xl bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-zinc-950 text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-lg shadow-teal-500/20"
                     >
                       <Shield className="w-4 h-4" />
-                      <span>Use my safe target ({bmrWarningData.bmrKcal.toLocaleString()} kcal)</span>
+                      <span>{isSavingTarget ? 'Saving...' : `Use my safe target (${bmrWarningData.bmrKcal.toLocaleString()} kcal)`}</span>
                     </button>
 
                     <button
@@ -1369,6 +1441,7 @@ export const MeTab: React.FC<MeTabProps> = ({
 
                       <button
                         type="button"
+                        disabled={isSavingTarget}
                         onClick={async () => {
                           const overrideTarget = bmrWarningData.enteredKcal;
                           setIsSavingTarget(true);
@@ -1389,6 +1462,9 @@ export const MeTab: React.FC<MeTabProps> = ({
                             setIsEditingTarget(false);
                             setTargetSaveSuccess(true);
                             setTimeout(() => setTargetSaveSuccess(false), 3000);
+                          } catch (err: any) {
+                            console.error('Override BMR target save failed:', err);
+                            showErrorToast(err?.message || 'Failed to save override target.');
                           } finally {
                             setIsSavingTarget(false);
                           }
@@ -2386,17 +2462,23 @@ export const MeTab: React.FC<MeTabProps> = ({
                     }
                     setIsUpdatingEmail(true);
                     try {
-                      const { error: authErr } = await supabase.auth.updateUser({ email: cleanEmail });
+                      const { error: authErr } = await supabase.auth.updateUser(
+                        { email: cleanEmail },
+                        { emailRedirectTo: 'https://forkcount.github.io' }
+                      );
                       if (authErr) throw authErr;
 
                       if (userId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) {
-                        await supabase.from('profiles').update({ email: cleanEmail }).eq('id', userId);
+                        const { error: profErr } = await supabase.from('profiles').update({ email: cleanEmail }).eq('id', userId);
+                        if (profErr) console.error('profiles email update error:', profErr);
                       }
                       await updateUserProfile({ email: cleanEmail });
                       setEmailChangeStatus('Confirmation link sent to your new email. Please verify to complete the change.');
                       setNewEmailInput('');
                     } catch (err: any) {
+                      console.error('Email update failed:', err);
                       setEmailChangeStatus(err?.message || 'Failed to update email.');
+                      showErrorToast(err?.message || 'Failed to update email.');
                     } finally {
                       setIsUpdatingEmail(false);
                     }
@@ -2465,8 +2547,10 @@ export const MeTab: React.FC<MeTabProps> = ({
                 />
                 <button
                   type="button"
+                  disabled={isUpdatingUsername}
                   onClick={async () => {
                     setUsernameChangeStatus(null);
+                    setIsUpdatingUsername(true);
                     try {
                       const res = await api.changeUsername(usernameChangeCurrentPwd, usernameChangeNewUsername);
                       await updateUserProfile({ username: res.username });
@@ -2474,12 +2558,16 @@ export const MeTab: React.FC<MeTabProps> = ({
                       setUsernameChangeCurrentPwd('');
                       setUsernameChangeNewUsername('');
                     } catch (err: any) {
+                      console.error('Change username error:', err);
                       setUsernameChangeStatus(err?.message || 'Failed to update username.');
+                      showErrorToast(err?.message || 'Failed to update username.');
+                    } finally {
+                      setIsUpdatingUsername(false);
                     }
                   }}
-                  className="w-full py-2 bg-teal-500 hover:bg-teal-400 text-zinc-950 font-bold rounded-lg text-xs"
+                  className="w-full py-2 bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-zinc-950 font-bold rounded-lg text-xs"
                 >
-                  Update Username
+                  {isUpdatingUsername ? 'Updating...' : 'Update Username'}
                 </button>
               </div>
               {usernameChangeStatus && (
@@ -2512,20 +2600,26 @@ export const MeTab: React.FC<MeTabProps> = ({
               />
               <button
                 type="button"
+                disabled={isUpdatingPassword}
                 onClick={async () => {
                   setPasswordChangeStatus(null);
+                  setIsUpdatingPassword(true);
                   try {
                     const res = await api.changePassword(currentPasswordInput, newPasswordInput);
                     setPasswordChangeStatus(res.message);
                     setCurrentPasswordInput('');
                     setNewPasswordInput('');
                   } catch (err: any) {
+                    console.error('Change password error:', err);
                     setPasswordChangeStatus(err?.message || 'Could not update password.');
+                    showErrorToast(err?.message || 'Could not update password.');
+                  } finally {
+                    setIsUpdatingPassword(false);
                   }
                 }}
-                className="w-full py-2 bg-teal-500 hover:bg-teal-400 text-zinc-950 font-bold rounded-lg text-xs"
+                className="w-full py-2 bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-zinc-950 font-bold rounded-lg text-xs"
               >
-                Update Password
+                {isUpdatingPassword ? 'Updating...' : 'Update Password'}
               </button>
               {passwordChangeStatus && (
                 <p role="status" aria-live="polite" className="text-[11px] text-teal-300">
@@ -2542,14 +2636,23 @@ export const MeTab: React.FC<MeTabProps> = ({
               {(sessionsList || []).length > 1 && (
                 <button
                   type="button"
+                  disabled={isRevokingAllSessions}
                   onClick={async () => {
-                    await api.revokeAllSessions();
-                    const res = await api.getSessions();
-                    setSessionsList(res.sessions || []);
+                    setIsRevokingAllSessions(true);
+                    try {
+                      await api.revokeAllSessions();
+                      const res = await api.getSessions();
+                      setSessionsList(res.sessions || []);
+                    } catch (err: any) {
+                      console.error('Revoke all sessions error:', err);
+                      showErrorToast(err?.message || 'Could not sign out other devices.');
+                    } finally {
+                      setIsRevokingAllSessions(false);
+                    }
                   }}
-                  className="text-[11px] text-rose-400 hover:text-rose-300 underline"
+                  className="text-[11px] text-rose-400 hover:text-rose-300 disabled:opacity-50 underline"
                 >
-                  Sign out all other devices
+                  {isRevokingAllSessions ? 'Signing out...' : 'Sign out all other devices'}
                 </button>
               )}
             </div>
@@ -2576,13 +2679,22 @@ export const MeTab: React.FC<MeTabProps> = ({
                   {!sess.isCurrent ? (
                     <button
                       type="button"
+                      disabled={revokingSessionId === sess.id}
                       onClick={async () => {
-                        await api.revokeSession(sess.id);
-                        setSessionsList((prev) => prev.filter((s) => s.id !== sess.id));
+                        setRevokingSessionId(sess.id);
+                        try {
+                          await api.revokeSession(sess.id);
+                          setSessionsList((prev) => prev.filter((s) => s.id !== sess.id));
+                        } catch (err: any) {
+                          console.error('Revoke session error:', err);
+                          showErrorToast(err?.message || 'Could not sign out device.');
+                        } finally {
+                          setRevokingSessionId(null);
+                        }
                       }}
-                      className="px-2.5 py-1 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 rounded-lg text-[11px] text-zinc-300"
+                      className="px-2.5 py-1 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 border border-zinc-700 rounded-lg text-[11px] text-zinc-300"
                     >
-                      Sign out
+                      {revokingSessionId === sess.id ? '...' : 'Sign out'}
                     </button>
                   ) : (
                     <button
@@ -2718,12 +2830,13 @@ export const MeTab: React.FC<MeTabProps> = ({
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
+              disabled={isExportingData}
               onClick={handleExportData}
               aria-label="Export data as JSON"
-              className="w-full p-2.5 bg-zinc-950 hover:bg-zinc-850 border border-zinc-800 rounded-xl text-xs font-medium text-zinc-300 flex items-center justify-center gap-2 transition-colors"
+              className="w-full p-2.5 bg-zinc-950 hover:bg-zinc-850 disabled:opacity-50 border border-zinc-800 rounded-xl text-xs font-medium text-zinc-300 flex items-center justify-center gap-2 transition-colors"
             >
               <Download className="w-4 h-4 text-teal-400" />
-              Export JSON
+              {isExportingData ? 'Exporting...' : 'Export JSON'}
             </button>
 
             <label className="w-full p-2.5 bg-zinc-950 hover:bg-zinc-850 border border-zinc-800 rounded-xl text-xs font-medium text-zinc-300 flex items-center justify-center gap-2 transition-colors cursor-pointer">
@@ -2782,6 +2895,19 @@ export const MeTab: React.FC<MeTabProps> = ({
               <span>Delete account</span>
             </button>
           </div>
+
+          {isDevAccount && onOpenHealthCheck && (
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={onOpenHealthCheck}
+                className="w-full p-2.5 bg-teal-500/10 hover:bg-teal-500/20 border border-teal-500/35 rounded-xl text-xs font-bold text-teal-300 flex items-center justify-center gap-2 transition-colors"
+              >
+                <Shield className="w-4 h-4 text-teal-400" />
+                <span>System Health Check (Dev)</span>
+              </button>
+            </div>
+          )}
 
           <SecretFooter className="pt-2 text-center text-[11px] font-mono text-zinc-400" />
         </div>

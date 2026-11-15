@@ -17,17 +17,25 @@ import {
   FileImage,
   Flame,
   Info,
-  Bookmark
+  Bookmark,
+  Globe,
+  ExternalLink
 } from 'lucide-react';
 import { useApp } from '../context/AppContext.js';
 import { api } from '../services/api.js';
 import { supabase } from '../services/supabase.js';
 import { BarcodeScannerModal } from './BarcodeScannerModal.js';
-import { lookupBarcodeProduct, BarcodeProduct } from '../services/barcodeService.js';
+import {
+  lookupBarcodeProduct,
+  searchOpenFoodFacts,
+  BarcodeProduct,
+  OpenFoodFactsSearchItem
+} from '../services/barcodeService.js';
 import {
   decipherFoodText,
   recalculateDecipheredFoodWithGrams,
   extractUsdaCandidateQuery,
+  parseQuantityAndFoodName,
   DecipheredFoodResult,
   DecipheredFoodItem
 } from '../utils/localAiEngine.js';
@@ -63,6 +71,17 @@ interface UsdaSearchFoodCard {
   fat: number;
 }
 
+interface WebFoodSearchResult {
+  name: string;
+  kcal: number;
+  protein: number;
+  carbs: number;
+  fat: number;
+  source_url: string;
+  source_name: string;
+  confidence: 'high' | 'medium' | 'low';
+}
+
 interface PhotoFoodCardItem {
   id: string;
   name: string;
@@ -85,7 +104,8 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
     setLastSelectedMeal,
     isGuest,
     openGuestLock,
-    consumeGuestAiCall
+    consumeGuestAiCall,
+    showErrorToast
   } = useApp();
 
   const [mealType, setMealType] = useState<MealType>(defaultMeal || lastSelectedMeal || 'breakfast');
@@ -102,14 +122,17 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // USDA FoodData Central Search State
-  const [isSearchingUsda, setIsSearchingUsda] = useState(false);
+  // Food Search Cascade State (Built-in -> USDA -> Open Food Facts -> search-food-web)
+  const [isSearchingFood, setIsSearchingFood] = useState(false);
+  const [searchStage, setSearchStage] = useState<'idle' | 'usda' | 'off' | 'web' | 'done'>('idle');
   const [usdaFoods, setUsdaFoods] = useState<UsdaSearchFoodCard[]>([]);
-  const [usdaCompletedQuery, setUsdaCompletedQuery] = useState<string | null>(null);
+  const [openFoodFactsFoods, setOpenFoodFactsFoods] = useState<OpenFoodFactsSearchItem[]>([]);
+  const [webFoodResult, setWebFoodResult] = useState<WebFoodSearchResult | null>(null);
+  const [foodSearchCompletedQuery, setFoodSearchCompletedQuery] = useState<string | null>(null);
   const [usdaRateLimited, setUsdaRateLimited] = useState(false);
   const [hasSelectedUsdaItem, setHasSelectedUsdaItem] = useState(false);
   const hasSelectedUsdaItemRef = useRef(false);
-  const usdaSearchSeqRef = useRef(0);
+  const foodSearchSeqRef = useRef(0);
 
   // Speech Recognition State
   const [isListening, setIsListening] = useState(false);
@@ -191,9 +214,12 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
       setMenuPhotos([]);
       setScannedDishes([]);
       setAddedDishIds({});
-      setIsSearchingUsda(false);
+      setIsSearchingFood(false);
+      setSearchStage('idle');
       setUsdaFoods([]);
-      setUsdaCompletedQuery(null);
+      setOpenFoodFactsFoods([]);
+      setWebFoodResult(null);
+      setFoodSearchCompletedQuery(null);
       setUsdaRateLimited(false);
       setHasSelectedUsdaItem(false);
       hasSelectedUsdaItemRef.current = false;
@@ -367,56 +393,71 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
   }, [isOpen]);
 
   const usdaCandidate = useMemo(() => extractUsdaCandidateQuery(rawTypedText), [rawTypedText]);
+  const parsedFoodQuery = useMemo(() => parseQuantityAndFoodName(rawTypedText), [rawTypedText]);
 
-  // 800ms debounced USDA FoodData Central search when typed food is NOT in the built-in list
+  // 800ms debounced food search cascade when typed food is NOT in the built-in list:
+  // 1. Built-in list (checked by usdaCandidate.shouldSearchUsda)
+  // 2. USDA FoodData Central
+  // 3. Open Food Facts
+  // 4. search-food-web (Gemini with Google Search Grounding)
   useEffect(() => {
     if (!isOpen) return;
 
     if (!usdaCandidate.shouldSearchUsda || !usdaCandidate.cleanQuery) {
-      setIsSearchingUsda(false);
+      setIsSearchingFood(false);
+      setSearchStage('idle');
       setUsdaFoods([]);
-      setUsdaCompletedQuery(null);
+      setOpenFoodFactsFoods([]);
+      setWebFoodResult(null);
+      setFoodSearchCompletedQuery(null);
       setUsdaRateLimited(false);
       return;
     }
 
-    const queryToSearch = usdaCandidate.cleanQuery;
-    const seq = ++usdaSearchSeqRef.current;
+    const queryToSearch = parsedFoodQuery.foodName || usdaCandidate.cleanQuery;
+    const seq = ++foodSearchSeqRef.current;
 
     const timer = setTimeout(async () => {
-      setIsSearchingUsda(true);
+      setIsSearchingFood(true);
+      setSearchStage('usda');
       setUsdaRateLimited(false);
+      setUsdaFoods([]);
+      setOpenFoodFactsFoods([]);
+      setWebFoodResult(null);
 
       try {
-        let payload: any = null;
-        const { data, error } = await supabase.functions.invoke('search-usda', {
-          body: { query: queryToSearch }
-        });
-
-        if (!error && data) {
-          payload = data;
-        } else {
-          // Server-side fallback proxy if the Edge Function has not been deployed yet (never uses client-side keys)
-          const fallbackRes = await fetch('/api/usda/fdc-search', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ query: queryToSearch })
+        // Step 1: USDA FoodData Central
+        let usdaPayload: any = null;
+        try {
+          const { data, error } = await supabase.functions.invoke('search-usda', {
+            body: { query: queryToSearch }
           });
-          if (fallbackRes.ok) {
-            payload = await fallbackRes.json();
+          if (!error && data) {
+            usdaPayload = data;
+          } else {
+            const fallbackRes = await fetch('/api/usda/fdc-search', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ query: queryToSearch })
+            });
+            if (fallbackRes.ok) {
+              usdaPayload = await fallbackRes.json();
+            }
           }
+        } catch (usdaErr) {
+          console.error('USDA search request failed:', usdaErr);
         }
 
-        if (seq !== usdaSearchSeqRef.current) return;
+        if (seq !== foodSearchSeqRef.current) return;
 
-        if (payload?.error === 'rate_limit') {
+        if (usdaPayload?.error === 'rate_limit') {
           setUsdaRateLimited(true);
-          setUsdaFoods([]);
-          setUsdaCompletedQuery(queryToSearch);
-        } else {
-          const list = Array.isArray(payload?.foods) ? payload.foods : [];
+        }
+
+        const rawUsdaList = Array.isArray(usdaPayload?.foods) ? usdaPayload.foods : [];
+        if (rawUsdaList.length > 0) {
           setUsdaFoods(
-            list.map((f: any) => ({
+            rawUsdaList.map((f: any) => ({
               name: String(f?.name || 'Food'),
               kcal: Math.round(Number(f?.kcal) || 0),
               protein: Math.round((Number(f?.protein) || 0) * 10) / 10,
@@ -424,21 +465,79 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
               fat: Math.round((Number(f?.fat) || 0) * 10) / 10
             }))
           );
-          setUsdaCompletedQuery(queryToSearch);
+          setFoodSearchCompletedQuery(rawTypedText);
+          setSearchStage('done');
+          setIsSearchingFood(false);
+          return;
         }
-      } catch {
-        if (seq !== usdaSearchSeqRef.current) return;
-        setUsdaFoods([]);
-        setUsdaCompletedQuery(queryToSearch);
+
+        // Step 2: Open Food Facts search
+        setSearchStage('off');
+        const offResults = await searchOpenFoodFacts(queryToSearch);
+        if (seq !== foodSearchSeqRef.current) return;
+
+        if (offResults.length > 0) {
+          setOpenFoodFactsFoods(offResults);
+          setFoodSearchCompletedQuery(rawTypedText);
+          setSearchStage('done');
+          setIsSearchingFood(false);
+          return;
+        }
+
+        // Step 3: search-food-web (Gemini with Google Search Grounding)
+        setSearchStage('web');
+        let webPayload: WebFoodSearchResult | null = null;
+        try {
+          const { data: edgeData, error: edgeErr } = await supabase.functions.invoke('search-food-web', {
+            body: {
+              query: rawTypedText,
+              quantity: parsedFoodQuery.quantity,
+              foodName: parsedFoodQuery.foodName
+            }
+          });
+          if (!edgeErr && edgeData && !edgeData.error && edgeData.name) {
+            webPayload = edgeData;
+          } else {
+            const fallbackRes = await fetch('/api/food/search-web', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                query: rawTypedText,
+                quantity: parsedFoodQuery.quantity,
+                foodName: parsedFoodQuery.foodName
+              })
+            });
+            if (fallbackRes.ok) {
+              const fbData = await fallbackRes.json();
+              if (fbData && !fbData.error && fbData.name) {
+                webPayload = fbData;
+              }
+            }
+          }
+        } catch (webErr) {
+          console.error('Web food search fallback failed:', webErr);
+        }
+
+        if (seq !== foodSearchSeqRef.current) return;
+
+        if (webPayload) {
+          setWebFoodResult(webPayload);
+        }
+        setFoodSearchCompletedQuery(rawTypedText);
+      } catch (searchErr) {
+        console.error('Food search cascade failed:', searchErr);
+        if (seq !== foodSearchSeqRef.current) return;
+        setFoodSearchCompletedQuery(rawTypedText);
       } finally {
-        if (seq === usdaSearchSeqRef.current) {
-          setIsSearchingUsda(false);
+        if (seq === foodSearchSeqRef.current) {
+          setIsSearchingFood(false);
+          setSearchStage('done');
         }
       }
     }, 800);
 
     return () => clearTimeout(timer);
-  }, [isOpen, usdaCandidate.shouldSearchUsda, usdaCandidate.cleanQuery]);
+  }, [isOpen, usdaCandidate.shouldSearchUsda, usdaCandidate.cleanQuery, rawTypedText, parsedFoodQuery.foodName, parsedFoodQuery.quantity]);
 
   // Tap handler for USDA FoodData Central cards: adds item to meal with editable gram input (default 100g)
   const handleSelectUsdaCard = (food: UsdaSearchFoodCard) => {
@@ -501,6 +600,179 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
       totalStandardDrinks: 0,
       healthRating: 8,
       healthLabel: 'Nutrition data from USDA FoodData Central (per 100g).',
+      whatToAdd: [],
+      whatToTakeOut: [],
+      isRecipe: false
+    };
+
+    const recalculated = recalculateDecipheredFoodWithGrams(
+      baseSummary,
+      nextOverrides,
+      macroTarget?.calories || 2000,
+      mealType
+    );
+
+    hasSelectedUsdaItemRef.current = true;
+    setHasSelectedUsdaItem(true);
+    if (!inputText.trim() && rawTypedText.trim()) {
+      setInputText(rawTypedText);
+    }
+    setParsedResult(recalculated);
+    setGramOverrides(nextOverrides);
+    setEditingWeightIndex(combinedItems.length - 1);
+    setFormError(null);
+  };
+
+  // Tap handler for Open Food Facts cards: adds item with 100g editable portion
+  const handleSelectOpenFoodFactsCard = (food: OpenFoodFactsSearchItem) => {
+    const newItem: DecipheredFoodItem = {
+      rawText: food.name,
+      name: food.name,
+      grams: 100,
+      isEstimatedWeight: false,
+      needsWeightConfirmation: false,
+      servingLabel: '100g',
+      calories: Math.round(food.kcal),
+      protein: Math.round(food.protein * 10) / 10,
+      carbs: Math.round(food.carbs * 10) / 10,
+      fat: Math.round(food.fat * 10) / 10,
+      fiber: 0,
+      sugar: 0,
+      sodiumMg: 0,
+      caffeineMg: 0,
+      standardDrinks: 0,
+      caloriesPer100g: food.kcal,
+      proteinPer100g: food.protein,
+      carbsPer100g: food.carbs,
+      fatPer100g: food.fat,
+      fiberPer100g: 0,
+      sugarPer100g: 0,
+      sodiumMgPer100g: 0,
+      category: 'processed'
+    };
+
+    const existingItems =
+      hasSelectedUsdaItemRef.current && parsedResult && !parsedResult.isRecipe
+        ? parsedResult.items
+        : [];
+    const combinedItems = [...existingItems, newItem];
+    const nextOverrides: Record<number, number> = {};
+    combinedItems.forEach((it, idx) => {
+      nextOverrides[idx] = idx < existingItems.length ? (gramOverrides[idx] ?? it.grams) : 100;
+    });
+
+    const baseSummary: DecipheredFoodResult = {
+      mealSummaryName:
+        combinedItems.length === 1
+          ? newItem.name
+          : `${combinedItems[0].name} + ${combinedItems.length - 1} more`,
+      items: combinedItems,
+      needsWeightConfirmation: false,
+      hasItemOver5kg: false,
+      isOver5000Kcal: false,
+      isExtremeCalorieMeal: false,
+      usedFallbackReference: false,
+      referenceDailyGoal: macroTarget?.calories || 2000,
+      totalCalories: combinedItems.reduce((s, i) => s + i.calories, 0),
+      totalProtein: Math.round(combinedItems.reduce((s, i) => s + i.protein, 0) * 10) / 10,
+      totalCarbs: Math.round(combinedItems.reduce((s, i) => s + i.carbs, 0) * 10) / 10,
+      totalFat: Math.round(combinedItems.reduce((s, i) => s + i.fat, 0) * 10) / 10,
+      totalFiber: 0,
+      totalSugar: 0,
+      totalSodiumMg: 0,
+      totalCaffeineMg: 0,
+      totalStandardDrinks: 0,
+      healthRating: 8,
+      healthLabel: 'Nutrition data from Open Food Facts (per 100g).',
+      whatToAdd: [],
+      whatToTakeOut: [],
+      isRecipe: false
+    };
+
+    const recalculated = recalculateDecipheredFoodWithGrams(
+      baseSummary,
+      nextOverrides,
+      macroTarget?.calories || 2000,
+      mealType
+    );
+
+    hasSelectedUsdaItemRef.current = true;
+    setHasSelectedUsdaItem(true);
+    if (!inputText.trim() && rawTypedText.trim()) {
+      setInputText(rawTypedText);
+    }
+    setParsedResult(recalculated);
+    setGramOverrides(nextOverrides);
+    setEditingWeightIndex(combinedItems.length - 1);
+    setFormError(null);
+  };
+
+  // Tap handler for search-food-web cards: adds item with parsed quantity grams (e.g. 56g from "56g Georgian spinach walnut salad")
+  const handleSelectWebFoodCard = (result: WebFoodSearchResult) => {
+    const numMatch = parsedFoodQuery.quantity.match(/(\d+(?:[.,]\d+)?)/);
+    const parsedGrams = numMatch
+      ? Math.max(1, Math.round(parseFloat(numMatch[1].replace(',', '.'))))
+      : 100;
+
+    const newItem: DecipheredFoodItem = {
+      rawText: rawTypedText || result.name,
+      name: result.name,
+      grams: parsedGrams,
+      isEstimatedWeight: result.confidence !== 'high',
+      needsWeightConfirmation: false,
+      servingLabel: `${parsedGrams}g portion`,
+      calories: Math.round(result.kcal),
+      protein: Math.round(result.protein * 10) / 10,
+      carbs: Math.round(result.carbs * 10) / 10,
+      fat: Math.round(result.fat * 10) / 10,
+      fiber: 0,
+      sugar: 0,
+      sodiumMg: 0,
+      caffeineMg: 0,
+      standardDrinks: 0,
+      caloriesPer100g: parsedGrams > 0 ? Math.round((result.kcal / parsedGrams) * 100) : result.kcal,
+      proteinPer100g: parsedGrams > 0 ? Math.round(((result.protein / parsedGrams) * 100) * 10) / 10 : result.protein,
+      carbsPer100g: parsedGrams > 0 ? Math.round(((result.carbs / parsedGrams) * 100) * 10) / 10 : result.carbs,
+      fatPer100g: parsedGrams > 0 ? Math.round(((result.fat / parsedGrams) * 100) * 10) / 10 : result.fat,
+      fiberPer100g: 0,
+      sugarPer100g: 0,
+      sodiumMgPer100g: 0,
+      category: 'processed'
+    };
+
+    const existingItems =
+      hasSelectedUsdaItemRef.current && parsedResult && !parsedResult.isRecipe
+        ? parsedResult.items
+        : [];
+    const combinedItems = [...existingItems, newItem];
+    const nextOverrides: Record<number, number> = {};
+    combinedItems.forEach((it, idx) => {
+      nextOverrides[idx] = idx < existingItems.length ? (gramOverrides[idx] ?? it.grams) : parsedGrams;
+    });
+
+    const baseSummary: DecipheredFoodResult = {
+      mealSummaryName:
+        combinedItems.length === 1
+          ? newItem.name
+          : `${combinedItems[0].name} + ${combinedItems.length - 1} more`,
+      items: combinedItems,
+      needsWeightConfirmation: false,
+      hasItemOver5kg: false,
+      isOver5000Kcal: false,
+      isExtremeCalorieMeal: false,
+      usedFallbackReference: false,
+      referenceDailyGoal: macroTarget?.calories || 2000,
+      totalCalories: combinedItems.reduce((s, i) => s + i.calories, 0),
+      totalProtein: Math.round(combinedItems.reduce((s, i) => s + i.protein, 0) * 10) / 10,
+      totalCarbs: Math.round(combinedItems.reduce((s, i) => s + i.carbs, 0) * 10) / 10,
+      totalFat: Math.round(combinedItems.reduce((s, i) => s + i.fat, 0) * 10) / 10,
+      totalFiber: 0,
+      totalSugar: 0,
+      totalSodiumMg: 0,
+      totalCaffeineMg: 0,
+      totalStandardDrinks: 0,
+      healthRating: 7,
+      healthLabel: `Web search source: ${result.source_name || 'Web'}`,
       whatToAdd: [],
       whatToTakeOut: [],
       isRecipe: false
@@ -813,7 +1085,10 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
       setSaveSuccessMsg(`Saved "${mealName}" to your saved meals!`);
       setTimeout(() => setSaveSuccessMsg(null), 4000);
     } catch (err: any) {
-      setFormError(err?.message || 'Failed to save meal.');
+      console.error('Failed to save meal:', err);
+      const msg = err?.message || 'Failed to save meal.';
+      setFormError(msg);
+      showErrorToast(msg);
     } finally {
       setIsSavingMeal(false);
     }
@@ -903,7 +1178,10 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
         );
       }
     } catch (err: any) {
-      setFormError(err?.message || 'Could not analyze food photo. Please try again.');
+      console.error('Food photo analysis failed:', err);
+      const msg = err?.message || 'Could not analyze food photo. Please try again.';
+      setFormError(msg);
+      showErrorToast(msg);
     } finally {
       setIsAnalyzingFoodPhoto(false);
     }
@@ -940,7 +1218,10 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
       setIsSubmitted(true);
       onClose();
     } catch (err: any) {
-      setFormError(err?.message || 'Failed to save photo items to diary.');
+      console.error('Failed to save photo items to diary:', err);
+      const msg = err?.message || 'Failed to save photo items to diary.';
+      setFormError(msg);
+      showErrorToast(msg);
       setIsLoggingPhotoItems(false);
     }
   };
@@ -989,8 +1270,11 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
       if (res && Array.isArray(res.dishes)) {
         setScannedDishes(res.dishes);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error analyzing menu:', err);
+      const msg = err?.message || 'Could not analyze menu photo.';
+      setFormError(msg);
+      showErrorToast(msg);
     } finally {
       setIsAnalyzingMenu(false);
     }
@@ -1018,8 +1302,9 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
         source: 'restaurant'
       });
       setAddedDishIds((prev) => ({ ...prev, [dish.id]: true }));
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to add dish:', err);
+      showErrorToast(err?.message || 'Failed to add menu dish.');
     }
   };
 
@@ -1342,9 +1627,12 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
                     setParsedResult(null);
                     setFormError(null);
                     setGramOverrides({});
-                    setIsSearchingUsda(false);
+                    setIsSearchingFood(false);
+                    setSearchStage('idle');
                     setUsdaFoods([]);
-                    setUsdaCompletedQuery(null);
+                    setOpenFoodFactsFoods([]);
+                    setWebFoodResult(null);
+                    setFoodSearchCompletedQuery(null);
                     setUsdaRateLimited(false);
                     hasSelectedUsdaItemRef.current = false;
                     setHasSelectedUsdaItem(false);
@@ -1540,21 +1828,23 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
                   </div>
                 )}
 
-                {/* USDA FoodData Central Search Results (when food is not in built-in list) */}
+                {/* Food Lookup Cascade Results (Built-in -> USDA -> Open Food Facts -> search-food-web) */}
                 {usdaCandidate.shouldSearchUsda && (
                   <div className="space-y-2">
-                    {isSearchingUsda ? (
+                    {isSearchingFood ? (
                       <div
                         role="status"
                         aria-live="polite"
                         className="p-3.5 bg-zinc-950 border border-teal-500/30 rounded-2xl flex items-center justify-center gap-2 text-xs font-semibold text-teal-300"
                       >
                         <Loader2 className="w-4 h-4 animate-spin text-teal-400 shrink-0" />
-                        <span>Searching USDA...</span>
-                      </div>
-                    ) : usdaRateLimited ? (
-                      <div className="p-3.5 bg-zinc-950 border border-amber-500/30 rounded-2xl text-xs text-amber-300 text-center">
-                        USDA rate limit reached. Please wait a moment and try again.
+                        <span>
+                          {searchStage === 'usda'
+                            ? 'Searching USDA...'
+                            : searchStage === 'off'
+                            ? 'Checking Open Food Facts...'
+                            : 'Searching web nutrition...'}
+                        </span>
                       </div>
                     ) : usdaFoods.length > 0 ? (
                       <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-3 space-y-2">
@@ -1588,9 +1878,118 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
                           ))}
                         </div>
                       </div>
-                    ) : usdaCompletedQuery === usdaCandidate.cleanQuery ? (
+                    ) : openFoodFactsFoods.length > 0 ? (
+                      <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-3 space-y-2">
+                        <div className="flex items-center justify-between px-0.5">
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-teal-400">
+                            Open Food Facts Results (per 100g)
+                          </span>
+                          <span className="text-[10px] text-zinc-400">Tap a food to add</span>
+                        </div>
+                        <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                          {openFoodFactsFoods.map((food, idx) => (
+                            <button
+                              key={`${food.name}-${idx}`}
+                              type="button"
+                              onClick={() => handleSelectOpenFoodFactsCard(food)}
+                              className="w-full text-left p-2.5 rounded-xl bg-zinc-900/90 hover:bg-zinc-800 border border-zinc-800 hover:border-teal-500/50 transition-colors flex items-center justify-between gap-2.5 group"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <span className="text-xs font-semibold text-zinc-100 block truncate group-hover:text-teal-300 transition-colors">
+                                  {food.name}
+                                </span>
+                                <span className="text-[11px] font-mono text-zinc-400 block mt-0.5">
+                                  {food.kcal} kcal · {food.protein}g P · {food.carbs}g C · {food.fat}g F
+                                </span>
+                              </div>
+                              <span className="px-2 py-1 rounded-lg bg-teal-500/15 text-teal-300 border border-teal-500/30 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0">
+                                <Plus className="w-3 h-3" />
+                                <span>100g</span>
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : webFoodResult ? (
+                      <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-3.5 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <Globe className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-teal-400">
+                              Web Search Result
+                            </span>
+                          </div>
+                          {/* Confidence Badge: high = green Verified, medium = amber Recipe estimate, low = red Unverified */}
+                          {webFoodResult.confidence === 'high' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                              <Check className="w-3 h-3" />
+                              <span>Verified</span>
+                            </span>
+                          ) : webFoodResult.confidence === 'medium' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                              <Info className="w-3 h-3" />
+                              <span>Recipe estimate</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                              <AlertTriangle className="w-3 h-3" />
+                              <span>Unverified — check source</span>
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Tappable food card */}
+                        <button
+                          type="button"
+                          onClick={() => handleSelectWebFoodCard(webFoodResult)}
+                          className="w-full text-left p-3 rounded-xl bg-zinc-900/90 hover:bg-zinc-800 border border-zinc-800 hover:border-teal-500/50 transition-colors flex items-center justify-between gap-3 group"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="text-xs font-semibold text-zinc-100 block group-hover:text-teal-300 transition-colors">
+                              {webFoodResult.name}
+                            </span>
+                            <span className="text-[11px] font-mono text-zinc-400 block mt-1">
+                              {webFoodResult.kcal} kcal · {webFoodResult.protein}g P · {webFoodResult.carbs}g C · {webFoodResult.fat}g F
+                            </span>
+                          </div>
+                          <span className="px-2.5 py-1.5 rounded-lg bg-teal-500/15 text-teal-300 border border-teal-500/30 text-xs font-semibold inline-flex items-center gap-1 shrink-0">
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>{parsedFoodQuery.quantity || '100g'}</span>
+                          </span>
+                        </button>
+
+                        {/* Source link */}
+                        {webFoodResult.source_url && (
+                          <div className="flex items-center justify-between text-xs pt-0.5 text-zinc-400">
+                            <span className="text-[11px] text-zinc-400">Source:</span>
+                            <a
+                              href={webFoodResult.source_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-400 hover:text-teal-300 hover:underline max-w-[240px] truncate"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span className="truncate">{webFoodResult.source_name || webFoodResult.source_url}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                          </div>
+                        )}
+
+                        {/* Low confidence warning banner */}
+                        {webFoodResult.confidence === 'low' && (
+                          <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 flex items-start gap-2 text-xs text-rose-300">
+                            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                            <span>This is an estimate from a web search. Check the source before logging.</span>
+                          </div>
+                        )}
+                      </div>
+                    ) : usdaRateLimited ? (
+                      <div className="p-3.5 bg-zinc-950 border border-amber-500/30 rounded-2xl text-xs text-amber-300 text-center">
+                        USDA rate limit reached. Please wait a moment and try again.
+                      </div>
+                    ) : foodSearchCompletedQuery === rawTypedText ? (
                       <div className="p-3.5 bg-zinc-950 border border-zinc-800 rounded-2xl text-xs text-zinc-400 text-center">
-                        No results in USDA. Try a different name.
+                        No results found in USDA, Open Food Facts, or web search. Try a different name.
                       </div>
                     ) : null}
                   </div>
@@ -2027,7 +2426,10 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
                 onClose();
                 return;
               } catch (err: any) {
-                setFormError(err?.message || 'Failed to log scanned product.');
+                console.error('Failed to log scanned product:', err);
+                const msg = err?.message || 'Failed to log scanned product.';
+                setFormError(msg);
+                showErrorToast(msg);
                 setIsSaving(false);
                 return;
               }
