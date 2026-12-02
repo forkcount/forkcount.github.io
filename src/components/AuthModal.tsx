@@ -529,8 +529,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
       // 2. Add starting weight record
       try {
         await addWeightLog(currentWeightNum, new Date().toISOString().slice(0, 10));
-      } catch {
-        // ignore if weight record already exists
+      } catch (weightErr) {
+        console.error('Onboarding addWeightLog failed:', weightErr);
       }
 
       trackEvent('onboarding_completed' as any);

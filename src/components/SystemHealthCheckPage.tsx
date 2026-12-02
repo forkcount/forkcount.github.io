@@ -48,13 +48,24 @@ export const SystemHealthCheckPage: React.FC<SystemHealthCheckPageProps> = ({ on
     },
     {
       id: 'diary_write_delete',
-      title: 'Write & Delete Test Diary Entry',
-      description: 'Writes a temporary row to public.diary_entries and deletes it immediately.',
+      title: 'Insert, Read Back & Delete Test Diary Entry',
+      description: 'Inserts a temporary row into public.diary_entries, reads it back, and deletes it.',
       status: 'running'
     }
   ]);
   const [isRunning, setIsRunning] = useState(false);
   const [lastRunAt, setLastRunAt] = useState<string | null>(null);
+
+  const formatSupabaseError = (err: any): string => {
+    if (!err) return 'Unknown error';
+    if (typeof err === 'string') return err;
+    const parts: string[] = [];
+    if (err.code) parts.push(`[${err.code}]`);
+    if (err.message) parts.push(String(err.message));
+    if (err.details) parts.push(`Details: ${err.details}`);
+    if (err.hint) parts.push(`Hint: ${err.hint}`);
+    return parts.join(' ') || String(err);
+  };
 
   const runHealthChecks = useCallback(async () => {
     setIsRunning(true);
@@ -83,7 +94,7 @@ export const SystemHealthCheckPage: React.FC<SystemHealthCheckPageProps> = ({ on
         status: 'pass',
         latencyMs,
         detail: activeSessionUserId
-          ? `Connected cleanly (${latencyMs}ms). Active auth session: ${activeSessionUserId}`
+          ? `Connected cleanly (${latencyMs}ms). Active auth.uid(): ${activeSessionUserId}`
           : `Connected cleanly (${latencyMs}ms). Note: No active Supabase Auth JWT session.`
       });
     } catch (err: any) {
@@ -95,7 +106,7 @@ export const SystemHealthCheckPage: React.FC<SystemHealthCheckPageProps> = ({ on
         description: 'Verifies active client connection and REST query latency against public.food_cache.',
         status: 'fail',
         latencyMs,
-        errorMessage: err?.message || String(err || 'Unknown Supabase connection error')
+        errorMessage: formatSupabaseError(err)
       });
     }
 
@@ -115,7 +126,7 @@ export const SystemHealthCheckPage: React.FC<SystemHealthCheckPageProps> = ({ on
         .maybeSingle();
       const latencyMs = Math.round(performance.now() - profStart);
       if (error) {
-        throw new Error(`${error.code ? `[${error.code}] ` : ''}${error.message}`);
+        throw new Error(formatSupabaseError(error));
       }
       if (!data) {
         throw new Error(
@@ -143,17 +154,18 @@ export const SystemHealthCheckPage: React.FC<SystemHealthCheckPageProps> = ({ on
       });
     }
 
-    // 3. Can the app write a test diary entry and delete it?
+    // 3. Can the app insert one row into diary_entries, read it back, then delete it?
     const diaryStart = performance.now();
+    let insertedTestId: string | null = null;
     try {
       if (!activeSessionUserId) {
         throw new Error(
-          'Cannot run RLS diary_entries write/delete check without an active Supabase Auth session (auth.uid() must match user_id).'
+          `Cannot run RLS diary_entries insert/read/delete check without an active Supabase Auth session (auth.uid() is null; React userId="${userId || 'none'}").`
         );
       }
       const todayStr = formatLocalDate();
       const testId = `${activeSessionUserId}_healthcheck_${Date.now()}`;
-      const { error: insertErr } = await supabase.from('diary_entries').upsert({
+      const testPayload = {
         id: testId,
         user_id: activeSessionUserId,
         date: todayStr,
@@ -173,39 +185,91 @@ export const SystemHealthCheckPage: React.FC<SystemHealthCheckPageProps> = ({ on
           }
         ],
         updated_at: new Date().toISOString()
+      };
+
+      console.log('[SystemHealthCheck diary_entries] Step 1 INSERT payload:', {
+        id: testId,
+        user_id: testPayload.user_id,
+        auth_uid: activeSessionUserId,
+        matchesAuthUid: testPayload.user_id === activeSessionUserId
       });
+
+      // Step 1: INSERT
+      const { error: insertErr } = await supabase.from('diary_entries').insert(testPayload);
       if (insertErr) {
-        throw new Error(`Write failed: ${insertErr.code ? `[${insertErr.code}] ` : ''}${insertErr.message}`);
+        console.error('SystemHealthCheck diary Step 1 (INSERT) failed:', insertErr);
+        throw new Error(`Step 1 (INSERT) failed: ${formatSupabaseError(insertErr)}`);
+      }
+      insertedTestId = testId;
+
+      // Step 2: READ BACK
+      const { data: readBackRow, error: readErr } = await supabase
+        .from('diary_entries')
+        .select('id, user_id, date, items, updated_at')
+        .eq('id', testId)
+        .eq('user_id', activeSessionUserId)
+        .maybeSingle();
+
+      if (readErr) {
+        console.error('SystemHealthCheck diary Step 2 (READ BACK) failed:', readErr);
+        throw new Error(`Step 2 (READ BACK) failed: ${formatSupabaseError(readErr)}`);
+      }
+      if (!readBackRow) {
+        throw new Error(
+          `Step 2 (READ BACK) failed: Row "${testId}" was inserted but SELECT returned null (check SELECT RLS policy on diary_entries).`
+        );
+      }
+      if (readBackRow.user_id !== activeSessionUserId) {
+        throw new Error(
+          `Step 2 (READ BACK) failed: user_id mismatch (expected "${activeSessionUserId}", got "${readBackRow.user_id}").`
+        );
       }
 
+      // Step 3: DELETE
       const { error: deleteErr } = await supabase
         .from('diary_entries')
         .delete()
         .eq('id', testId)
         .eq('user_id', activeSessionUserId);
       if (deleteErr) {
-        throw new Error(`Write succeeded, but delete failed: ${deleteErr.code ? `[${deleteErr.code}] ` : ''}${deleteErr.message}`);
+        console.error('SystemHealthCheck diary Step 3 (DELETE) failed:', deleteErr);
+        throw new Error(`Step 3 (DELETE) failed: ${formatSupabaseError(deleteErr)}`);
       }
+      insertedTestId = null;
 
       const latencyMs = Math.round(performance.now() - diaryStart);
       results.push({
         id: 'diary_write_delete',
-        title: 'Write & Delete Test Diary Entry',
-        description: 'Writes a temporary row to public.diary_entries and deletes it immediately.',
+        title: 'Insert, Read Back & Delete Test Diary Entry',
+        description: 'Inserts a temporary row into public.diary_entries, reads it back, and deletes it.',
         status: 'pass',
         latencyMs,
-        detail: `Upserted and deleted temporary entry (${testId}) cleanly in ${latencyMs}ms.`
+        detail: `Inserted, read back (${Array.isArray(readBackRow.items) ? readBackRow.items.length : 0} item), and deleted row (${testId}) for user_id=${activeSessionUserId} in ${latencyMs}ms.`
       });
     } catch (err: any) {
+      if (insertedTestId && activeSessionUserId) {
+        try {
+          const { error: cleanupErr } = await supabase
+            .from('diary_entries')
+            .delete()
+            .eq('id', insertedTestId)
+            .eq('user_id', activeSessionUserId);
+          if (cleanupErr) {
+            console.error('SystemHealthCheck cleanup delete failed:', cleanupErr);
+          }
+        } catch (cleanupEx) {
+          console.error('SystemHealthCheck cleanup delete exception:', cleanupEx);
+        }
+      }
       const latencyMs = Math.round(performance.now() - diaryStart);
       console.error('SystemHealthCheck diary_write_delete failed:', err);
       results.push({
         id: 'diary_write_delete',
-        title: 'Write & Delete Test Diary Entry',
-        description: 'Writes a temporary row to public.diary_entries and deletes it immediately.',
+        title: 'Insert, Read Back & Delete Test Diary Entry',
+        description: 'Inserts a temporary row into public.diary_entries, reads it back, and deletes it.',
         status: 'fail',
         latencyMs,
-        errorMessage: err?.message || String(err || 'Failed diary write/delete check')
+        errorMessage: err?.message || formatSupabaseError(err)
       });
     }
 

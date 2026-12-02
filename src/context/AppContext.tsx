@@ -842,7 +842,14 @@ export const AppProvider: React.FC<{
     }
     const prevStreak = profile.currentStreak ?? stats.currentStreak ?? stats.foodStreak ?? 0;
     const prevDaySnapshot = food.date === activeDate ? [...diaryItems] : [];
-    const item = await api.addFood(food);
+    let item: FoodItem;
+    try {
+      item = await api.addFood(food);
+    } catch (err: any) {
+      console.error('AppContext.addFoodItem failed:', err);
+      showErrorToast(err?.message || 'Failed to save food entry to database.');
+      throw err;
+    }
     trackEventOnce('first_meal_logged');
     if (food.date === activeDate) {
       const nextDaySnapshot = [...prevDaySnapshot, item];
@@ -879,18 +886,37 @@ export const AppProvider: React.FC<{
   const updateFoodItem = async (id: string, updates: Partial<FoodItem>): Promise<void> => {
     const prevStreak = profile.currentStreak ?? stats.currentStreak ?? stats.foodStreak ?? 0;
     const prevDaySnapshot = [...diaryItems];
+    const prevAllSnapshot = [...allDiaryItems];
     const nextDaySnapshot = prevDaySnapshot.map(i => (i.id === id ? { ...i, ...updates } : i));
     setDiaryItems(nextDaySnapshot);
     setAllDiaryItems(prev => prev.map(i => (i.id === id ? { ...i, ...updates } : i)));
-    await api.updateFood(id, updates);
+    try {
+      await api.updateFood(id, updates);
+    } catch (err: any) {
+      console.error('AppContext.updateFoodItem failed:', err);
+      setDiaryItems(prevDaySnapshot);
+      setAllDiaryItems(prevAllSnapshot);
+      showErrorToast(err?.message || 'Failed to update food entry.');
+      throw err;
+    }
     void evaluateGamificationTriggers(prevDaySnapshot, nextDaySnapshot, prevStreak);
   };
 
   const deleteFoodItem = async (id: string): Promise<void> => {
     const target = diaryItems.find(i => i.id === id);
+    const prevDaySnapshot = [...diaryItems];
+    const prevAllSnapshot = [...allDiaryItems];
     setDiaryItems(prev => prev.filter(i => i.id !== id));
     setAllDiaryItems(prev => prev.filter(i => i.id !== id));
-    await api.deleteFood(id);
+    try {
+      await api.deleteFood(id);
+    } catch (err: any) {
+      console.error('AppContext.deleteFoodItem failed:', err);
+      setDiaryItems(prevDaySnapshot);
+      setAllDiaryItems(prevAllSnapshot);
+      showErrorToast(err?.message || 'Failed to delete food entry.');
+      return;
+    }
     void api.recalculateAndPersistStreak()
       .then((streakRes) => {
         setProfile((prev) => ({
@@ -920,23 +946,40 @@ export const AppProvider: React.FC<{
   const logFoodAgainTomorrow = async (food: FoodItem): Promise<void> => {
     const tomorrowStr = addDaysLocal(food.date, 1);
     const { id: _id, userId: _u, createdAt: _c, ...rest } = food;
-    await addFoodItem({
-      ...rest,
-      date: tomorrowStr
-    });
+    try {
+      await addFoodItem({
+        ...rest,
+        date: tomorrowStr
+      });
+    } catch (err: any) {
+      console.error('AppContext.logFoodAgainTomorrow failed:', err);
+      throw err;
+    }
   };
 
   const updateWaterGlasses = async (glasses: number): Promise<void> => {
     const prevGlasses = waterGlasses;
     triggerHaptic(glasses >= 8 ? 'success' : 'light');
     setWaterGlasses(glasses);
-    await api.setWater(activeDate, glasses);
+    try {
+      await api.setWater(activeDate, glasses);
+    } catch (err: any) {
+      console.error('AppContext.updateWaterGlasses failed:', err);
+      setWaterGlasses(prevGlasses);
+      showErrorToast(err?.message || 'Failed to save water entry.');
+      return;
+    }
     loadGeneralData();
     if (glasses < prevGlasses) {
       showUndoToast(`Removed water glass (${glasses} left)`, async () => {
         setWaterGlasses(prevGlasses);
-        await api.setWater(activeDate, prevGlasses);
-        loadGeneralData();
+        try {
+          await api.setWater(activeDate, prevGlasses);
+          loadGeneralData();
+        } catch (err: any) {
+          console.error('AppContext.updateWaterGlasses undo failed:', err);
+          showErrorToast(err?.message || 'Failed to restore water entry.');
+        }
       });
     }
   };
@@ -947,18 +990,34 @@ export const AppProvider: React.FC<{
       throw new Error('Guest account locked');
     }
     triggerHaptic('medium');
-    const item = await api.addExercise(exercise);
-    setExercises(prev => [...prev, item]);
-    setAllExercises(prev => [...prev, item]);
-    loadGeneralData();
-    return item;
+    try {
+      const item = await api.addExercise(exercise);
+      setExercises(prev => [...prev, item]);
+      setAllExercises(prev => [...prev, item]);
+      loadGeneralData();
+      return item;
+    } catch (err: any) {
+      console.error('AppContext.addExerciseItem failed:', err);
+      showErrorToast(err?.message || 'Failed to save exercise entry.');
+      throw err;
+    }
   };
 
   const deleteExerciseItem = async (id: string): Promise<void> => {
     const target = exercises.find(e => e.id === id);
+    const prevExercises = [...exercises];
+    const prevAllExercises = [...allExercises];
     setExercises(prev => prev.filter(e => e.id !== id));
     setAllExercises(prev => prev.filter(e => e.id !== id));
-    await api.deleteExercise(id);
+    try {
+      await api.deleteExercise(id);
+    } catch (err: any) {
+      console.error('AppContext.deleteExerciseItem failed:', err);
+      setExercises(prevExercises);
+      setAllExercises(prevAllExercises);
+      showErrorToast(err?.message || 'Failed to delete exercise entry.');
+      return;
+    }
     if (target) {
       showUndoToast(`Deleted "${target.activityName}"`, async () => {
         const { id: _id, userId: _u, createdAt: _c, ...rest } = target;
@@ -977,7 +1036,14 @@ export const AppProvider: React.FC<{
       return;
     }
     triggerHaptic('light');
-    const record = await api.addWeight(date, weightKg);
+    let record: WeightRecord;
+    try {
+      record = await api.addWeight(date, weightKg);
+    } catch (err: any) {
+      console.error('AppContext.addWeightLog failed:', err);
+      showErrorToast(err?.message || 'Failed to save weight entry.');
+      throw err;
+    }
     setWeights(prev => {
       const idx = prev.findIndex(w => w.date === date);
       let next: WeightRecord[];
@@ -1051,8 +1117,16 @@ export const AppProvider: React.FC<{
 
   const deleteWeightLog = async (id: string): Promise<void> => {
     const target = weights.find(w => w.id === id);
+    const prevWeights = [...weights];
     setWeights(prev => prev.filter(w => w.id !== id));
-    await api.deleteWeight(id);
+    try {
+      await api.deleteWeight(id);
+    } catch (err: any) {
+      console.error('AppContext.deleteWeightLog failed:', err);
+      setWeights(prevWeights);
+      showErrorToast(err?.message || 'Failed to delete weight entry.');
+      return;
+    }
     if (target) {
       showUndoToast(`Deleted weight entry (${target.weightKg}kg)`, async () => {
         await addWeightLog(target.weightKg, target.date);
@@ -1063,16 +1137,22 @@ export const AppProvider: React.FC<{
   const copyYesterdayMeals = async (mealType?: MealType): Promise<number> => {
     const prevStreak = profile.currentStreak ?? stats.currentStreak ?? stats.foodStreak ?? 0;
     const prevDaySnapshot = [...diaryItems];
-    const res = await api.copyYesterday(activeDate, mealType);
-    if (res.items && res.items.length > 0) {
-      triggerHaptic('medium');
-      const nextDaySnapshot = [...prevDaySnapshot, ...res.items];
-      setDiaryItems(nextDaySnapshot);
-      setAllDiaryItems(prev => [...prev, ...res.items]);
-      void evaluateGamificationTriggers(prevDaySnapshot, nextDaySnapshot, prevStreak);
+    try {
+      const res = await api.copyYesterday(activeDate, mealType);
+      if (res.items && res.items.length > 0) {
+        triggerHaptic('medium');
+        const nextDaySnapshot = [...prevDaySnapshot, ...res.items];
+        setDiaryItems(nextDaySnapshot);
+        setAllDiaryItems(prev => [...prev, ...res.items]);
+        void evaluateGamificationTriggers(prevDaySnapshot, nextDaySnapshot, prevStreak);
+      }
+      loadGeneralData();
+      return res.count;
+    } catch (err: any) {
+      console.error('AppContext.copyYesterdayMeals failed:', err);
+      showErrorToast(err?.message || 'Failed to copy yesterday meals.');
+      throw err;
     }
-    loadGeneralData();
-    return res.count;
   };
 
   const updateUserProfile = async (updates: Partial<UserProfile>): Promise<void> => {

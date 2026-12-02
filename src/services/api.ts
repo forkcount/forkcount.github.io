@@ -23,7 +23,7 @@ import type {
   ReportedPostRecord,
   WeightRecord
 } from '../types/index.js';
-import { parseIngredientLine, BUILTIN_FOODS } from '../server/foodData.js';
+import { parseIngredientLine } from '../server/foodData.js';
 import { decipherFoodText, decipherExerciseText } from '../utils/localAiEngine.js';
 import { formatLocalDate, addDaysLocal } from '../utils/dateUtils.js';
 import { getClientDeviceFingerprint } from '../utils/validation.js';
@@ -149,15 +149,97 @@ function cleanUndefinedForSupabase(obj: any): any {
 
 const PROFILES_COLUMNS = '*';
 
+function formatSupabaseError(err: any): string {
+  if (!err) return 'Unknown Supabase error';
+  if (typeof err === 'string') return err;
+  const parts: string[] = [];
+  if (err.code) parts.push(`[${err.code}]`);
+  if (err.message) parts.push(String(err.message));
+  if (err.details) parts.push(`Details: ${err.details}`);
+  if (err.hint) parts.push(`Hint: ${err.hint}`);
+  return parts.join(' ') || String(err);
+}
+
+function createSupabaseError(prefix: string, err: any): Error {
+  const wrapped = new Error(`${prefix}: ${formatSupabaseError(err)}`);
+  (wrapped as any).cause = err;
+  (wrapped as any).code = err?.code;
+  (wrapped as any).details = err?.details;
+  (wrapped as any).hint = err?.hint;
+  return wrapped;
+}
+
+function isLocalOnlyUserId(userId?: string | null): boolean {
+  if (!userId) return true;
+  const clean = String(userId).trim();
+  return clean === 'guest' || clean.startsWith('guest_') || clean === 'usr_demo_forkcount_preview';
+}
+
+async function getSupabaseAuthUid(): Promise<string | null> {
+  try {
+    const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+    if (sessionErr) {
+      console.error('[Supabase Auth] getSession error:', sessionErr);
+    }
+    if (sessionData?.session?.user?.id) {
+      return sessionData.session.user.id;
+    }
+    const { data: userData, error: userErr } = await supabase.auth.getUser();
+    if (userErr && userErr.name !== 'AuthSessionMissingError') {
+      console.error('[Supabase Auth] getUser error:', userErr);
+    }
+    return userData?.user?.id || null;
+  } catch (err) {
+    console.error('[Supabase Auth] Exception resolving auth.uid():', err);
+    return null;
+  }
+}
+
 async function safeUpsert(table: string, data: any) {
   try {
     const cleaned = cleanUndefinedForSupabase(data);
     if (table === 'profiles' && !isUuid(cleaned?.id)) {
       return cleaned;
     }
-    if (table !== 'profiles' && cleaned?.user_id && String(cleaned.user_id).startsWith('guest')) {
+    if (table !== 'profiles' && isLocalOnlyUserId(cleaned?.user_id)) {
       return cleaned;
     }
+
+    const authUid = await getSupabaseAuthUid();
+    const payloadUserId = table === 'profiles' ? cleaned?.id : cleaned?.user_id;
+    console.log(`[Supabase ${table} upsert]`, {
+      payloadUserId,
+      authUid,
+      matchesAuthUid: Boolean(authUid && payloadUserId === authUid),
+      rowId: cleaned?.id
+    });
+
+    if (!authUid) {
+      const authErr = new Error(
+        `Cannot write to ${table}: no active Supabase Auth session (auth.uid() is null, payload user_id="${payloadUserId}").`
+      );
+      console.error(`[Supabase ${table} upsert] Missing auth.uid() session:`, {
+        table,
+        payloadUserId,
+        authUid: null,
+        error: authErr
+      });
+      throw authErr;
+    }
+
+    if (table !== 'profiles' && payloadUserId !== authUid) {
+      console.warn(
+        `[Supabase ${table} upsert] Overriding mismatched user_id "${payloadUserId}" with auth.uid() "${authUid}"`
+      );
+      cleaned.user_id = authUid;
+    } else if (table === 'profiles' && cleaned?.id !== authUid) {
+      const mismatchErr = new Error(
+        `Profile id mismatch: payload id="${cleaned?.id}" does not match auth.uid()="${authUid}".`
+      );
+      console.error(`[Supabase ${table} upsert] Profile id mismatch:`, mismatchErr);
+      throw mismatchErr;
+    }
+
     const { error } = await supabase.from(table).upsert(cleaned);
     if (error) {
       if (
@@ -173,27 +255,53 @@ async function safeUpsert(table: string, data: any) {
         } = cleaned;
         const retry = await supabase.from('profiles').upsert(fallbackRow);
         if (retry.error) {
-          console.warn(`Supabase fallback upsert warning on ${table}:`, retry.error.message);
+          console.error(`Supabase fallback upsert error on ${table}:`, retry.error);
+          throw createSupabaseError(`Supabase upsert failed on ${table}`, retry.error);
         }
         return cleaned;
       }
-      console.warn(`Supabase upsert warning on ${table}:`, error.message);
+      console.error(`Supabase upsert error on ${table}:`, error);
+      throw createSupabaseError(`Supabase upsert failed on ${table}`, error);
     }
     return cleaned;
   } catch (err) {
-    console.warn(`Supabase upsert exception on ${table}:`, err);
-    return data;
+    console.error(`Supabase upsert exception on ${table}:`, err);
+    throw err;
   }
 }
 
-async function safeDelete(table: string, id: string) {
+async function safeDelete(table: string, id: string, expectedUserId?: string) {
   try {
-    const { error } = await supabase.from(table).delete().eq('id', id);
+    if (isLocalOnlyUserId(expectedUserId)) {
+      return;
+    }
+    const authUid = await getSupabaseAuthUid();
+    console.log(`[Supabase ${table} delete]`, {
+      rowId: id,
+      expectedUserId: expectedUserId ?? null,
+      authUid,
+      matchesAuthUid: Boolean(authUid && (!expectedUserId || expectedUserId === authUid))
+    });
+    if (!authUid) {
+      const authErr = new Error(
+        `Cannot delete from ${table}: no active Supabase Auth session (auth.uid() is null).`
+      );
+      console.error(`[Supabase ${table} delete] Missing auth.uid() session:`, authErr);
+      throw authErr;
+    }
+
+    let query = supabase.from(table).delete().eq('id', id);
+    if (table !== 'profiles') {
+      query = query.eq('user_id', authUid);
+    }
+    const { error } = await query;
     if (error) {
-      console.warn(`Supabase delete warning on ${table}:`, error.message);
+      console.error(`Supabase delete error on ${table}:`, error);
+      throw createSupabaseError(`Supabase delete failed on ${table}`, error);
     }
   } catch (err) {
-    console.warn(`Supabase delete exception on ${table}:`, err);
+    console.error(`Supabase delete exception on ${table}:`, err);
+    throw err;
   }
 }
 
@@ -1825,25 +1933,42 @@ class ApiService {
     return { token: userId, userId, email: 'demo@forkcount.app' };
   }
 
+  private async resolveActiveUserId(contextLabel: string): Promise<{
+    userId: string;
+    authUid: string | null;
+    tokenUserId: string | null;
+  }> {
+    const tokenUserId = this.token;
+    const authUid = await getSupabaseAuthUid();
+    if (authUid && tokenUserId !== authUid) {
+      console.warn(`[${contextLabel}] Syncing local tokenUserId (${tokenUserId}) to Supabase auth.uid() (${authUid})`);
+      this.setToken(authUid, false);
+    }
+    const userId = authUid || tokenUserId || 'guest';
+    return { userId, authUid, tokenUserId };
+  }
+
   // Diary Functions
   async getDiary(date: string): Promise<{ date: string; items: FoodItem[] }> {
-    const userId = this.token || 'guest';
+    const { userId, authUid } = await this.resolveActiveUserId('getDiary');
     const entryId = `${userId}_${date}`;
 
-    try {
-      const { data, error } = await supabase
-        .from('diary_entries')
-        .select('*')
-        .eq('id', entryId)
-        .maybeSingle();
-      if (error) console.error('getDiary Supabase error:', error);
-      if (!error && data && Array.isArray(data.items)) {
-        this.localCache.diary[date] = data.items;
-        saveLocalCache(this.localCache);
-        return { date, items: data.items };
+    if (authUid && !isLocalOnlyUserId(userId)) {
+      try {
+        const { data, error } = await supabase
+          .from('diary_entries')
+          .select('*')
+          .eq('id', entryId)
+          .maybeSingle();
+        if (error) console.error('getDiary Supabase error:', error);
+        if (!error && data && Array.isArray(data.items)) {
+          this.localCache.diary[date] = data.items;
+          saveLocalCache(this.localCache);
+          return { date, items: data.items };
+        }
+      } catch (err) {
+        console.error('getDiary Supabase exception:', err);
       }
-    } catch (err) {
-      console.error('getDiary Supabase exception:', err);
     }
 
     // Try server /api/diary?date=${date} if logged in
@@ -1870,24 +1995,26 @@ class ApiService {
   }
 
   async getAllDiary(): Promise<{ items: FoodItem[] }> {
-    const userId = this.token || 'guest';
-    try {
-      const { data, error } = await supabase
-        .from('diary_entries')
-        .select('*')
-        .eq('user_id', userId);
-      if (error) console.error('getAllDiary Supabase error:', error);
-      if (!error && data && data.length > 0) {
-        const all: FoodItem[] = [];
-        data.forEach((d: any) => {
-          if (Array.isArray(d.items)) {
-            all.push(...d.items);
-          }
-        });
-        return { items: all };
+    const { userId, authUid } = await this.resolveActiveUserId('getAllDiary');
+    if (authUid && !isLocalOnlyUserId(userId)) {
+      try {
+        const { data, error } = await supabase
+          .from('diary_entries')
+          .select('*')
+          .eq('user_id', userId);
+        if (error) console.error('getAllDiary Supabase error:', error);
+        if (!error && data && data.length > 0) {
+          const all: FoodItem[] = [];
+          data.forEach((d: any) => {
+            if (Array.isArray(d.items)) {
+              all.push(...d.items);
+            }
+          });
+          return { items: all };
+        }
+      } catch (err) {
+        console.error('getAllDiary Supabase exception:', err);
       }
-    } catch (err) {
-      console.error('getAllDiary Supabase exception:', err);
     }
 
     // Try server /api/diary/all
@@ -1913,7 +2040,7 @@ class ApiService {
   }
 
   async addFood(food: Omit<FoodItem, 'id' | 'userId' | 'createdAt'>): Promise<FoodItem> {
-    const userId = this.token || 'guest';
+    const { userId, authUid, tokenUserId } = await this.resolveActiveUserId('addFood');
     const date = food.date || formatLocalDate();
     const id = `item_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const newItem: FoodItem = {
@@ -1927,23 +2054,38 @@ class ApiService {
     const updated = [...current.items, newItem];
     const entryId = `${userId}_${date}`;
 
-    this.notifySaveStatus('saving');
-    try {
-      await safeUpsert('diary_entries', {
-        id: entryId,
-        user_id: userId,
-        date,
-        items: updated,
-        updated_at: new Date().toISOString()
-      });
-      this.notifySaveStatus('saved');
-    } catch (err) {
-      console.warn('Error saving diary entry to Supabase:', err);
-      this.notifySaveStatus('error');
+    console.log('[diary_entries] addFood write check:', {
+      entryId,
+      date,
+      payloadUserId: userId,
+      authUid,
+      tokenUserId,
+      matchesAuthUid: Boolean(authUid && userId === authUid),
+      itemCount: updated.length
+    });
+
+    if (!isLocalOnlyUserId(userId)) {
+      this.notifySaveStatus('saving');
+      try {
+        await safeUpsert('diary_entries', {
+          id: entryId,
+          user_id: userId,
+          date,
+          items: updated,
+          updated_at: new Date().toISOString()
+        });
+        this.notifySaveStatus('saved');
+      } catch (err) {
+        console.error('Error saving diary entry to Supabase (addFood):', err);
+        this.notifySaveStatus('error');
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          throw err;
+        }
+      }
     }
 
-    // Persist to local server if authenticated
-    if (this.token && !this.token.startsWith('guest_')) {
+    // Persist to local server if running on non-static host
+    if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       try {
         await fetch('/api/diary', {
           method: 'POST',
@@ -1962,7 +2104,7 @@ class ApiService {
   }
 
   async updateFood(id: string, updates: Partial<FoodItem>): Promise<FoodItem> {
-    const userId = this.token || 'guest';
+    const { userId, authUid, tokenUserId } = await this.resolveActiveUserId('updateFood');
     let targetDate = updates.date || formatLocalDate();
 
     for (const d of Object.keys(this.localCache.diary)) {
@@ -1987,22 +2129,37 @@ class ApiService {
     }
 
     const entryId = `${userId}_${targetDate}`;
-    this.notifySaveStatus('saving');
-    try {
-      await safeUpsert('diary_entries', {
-        id: entryId,
-        user_id: userId,
-        date: targetDate,
-        items: updated,
-        updated_at: new Date().toISOString()
-      });
-      this.notifySaveStatus('saved');
-    } catch (err) {
-      console.error('Error updating diary entry to Supabase:', err);
-      this.notifySaveStatus('error');
+    console.log('[diary_entries] updateFood write check:', {
+      entryId,
+      targetDate,
+      payloadUserId: userId,
+      authUid,
+      tokenUserId,
+      matchesAuthUid: Boolean(authUid && userId === authUid),
+      itemId: id
+    });
+
+    if (!isLocalOnlyUserId(userId)) {
+      this.notifySaveStatus('saving');
+      try {
+        await safeUpsert('diary_entries', {
+          id: entryId,
+          user_id: userId,
+          date: targetDate,
+          items: updated,
+          updated_at: new Date().toISOString()
+        });
+        this.notifySaveStatus('saved');
+      } catch (err) {
+        console.error('Error updating diary entry to Supabase (updateFood):', err);
+        this.notifySaveStatus('error');
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          throw err;
+        }
+      }
     }
 
-    if (this.token && !this.token.startsWith('guest_')) {
+    if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       try {
         await fetch(`/api/diary/${id}`, {
           method: 'PUT',
@@ -2021,7 +2178,7 @@ class ApiService {
   }
 
   async deleteFood(id: string): Promise<{ success: boolean }> {
-    const userId = this.token || 'guest';
+    const { userId, authUid, tokenUserId } = await this.resolveActiveUserId('deleteFood');
     let targetDate = formatLocalDate();
 
     for (const d of Object.keys(this.localCache.diary)) {
@@ -2035,22 +2192,37 @@ class ApiService {
     const updated = current.items.filter((it) => it.id !== id);
     const entryId = `${userId}_${targetDate}`;
 
-    this.notifySaveStatus('saving');
-    try {
-      await safeUpsert('diary_entries', {
-        id: entryId,
-        user_id: userId,
-        date: targetDate,
-        items: updated,
-        updated_at: new Date().toISOString()
-      });
-      this.notifySaveStatus('saved');
-    } catch (err) {
-      console.error('Error deleting food item from Supabase:', err);
-      this.notifySaveStatus('error');
+    console.log('[diary_entries] deleteFood write check:', {
+      entryId,
+      targetDate,
+      payloadUserId: userId,
+      authUid,
+      tokenUserId,
+      matchesAuthUid: Boolean(authUid && userId === authUid),
+      deletedItemId: id
+    });
+
+    if (!isLocalOnlyUserId(userId)) {
+      this.notifySaveStatus('saving');
+      try {
+        await safeUpsert('diary_entries', {
+          id: entryId,
+          user_id: userId,
+          date: targetDate,
+          items: updated,
+          updated_at: new Date().toISOString()
+        });
+        this.notifySaveStatus('saved');
+      } catch (err) {
+        console.error('Error deleting food item from Supabase (deleteFood):', err);
+        this.notifySaveStatus('error');
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          throw err;
+        }
+      }
     }
 
-    if (this.token && !this.token.startsWith('guest_')) {
+    if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       try {
         await fetch(`/api/diary/${id}`, {
           method: 'DELETE',
@@ -2072,7 +2244,7 @@ class ApiService {
     longestStreak: number;
     lastLoggedDate: string | null;
   }> {
-    const userId = this.token || 'guest';
+    const { userId, authUid } = await this.resolveActiveUserId('recalculateAndPersistStreak');
     const todayStr = formatLocalDate();
     const loggedDates = new Set<string>();
 
@@ -2087,7 +2259,7 @@ class ApiService {
     }
 
     // Merge with Supabase diary_entries for signed-in user
-    if (userId && !userId.startsWith('guest')) {
+    if (authUid && !isLocalOnlyUserId(userId)) {
       try {
         const { data, error } = await supabase
           .from('diary_entries')
@@ -2235,35 +2407,35 @@ class ApiService {
 
   // Water
   async getWater(date: string): Promise<{ date: string; glasses: number; ml: number }> {
-    const userId = this.token || 'guest';
+    const { userId, authUid } = await this.resolveActiveUserId('getWater');
     const entryId = `${userId}_${date}`;
-    try {
-      const { data, error } = await supabase
-        .from('water_entries')
-        .select('*')
-        .eq('id', entryId)
-        .maybeSingle();
-      if (error) console.error('getWater Supabase error:', error);
-      if (!error && data) {
-        const rawVal = data.glasses ?? 0;
-        const glasses = Number(rawVal > 30 ? Math.round(rawVal / 250) : rawVal) || 0;
-        const ml = Number(data.ml || glasses * 250);
-        this.localCache.water[date] = glasses;
-        saveLocalCache(this.localCache);
-        return { date, glasses, ml };
+    if (authUid && !isLocalOnlyUserId(userId)) {
+      try {
+        const { data, error } = await supabase
+          .from('water_entries')
+          .select('*')
+          .eq('id', entryId)
+          .maybeSingle();
+        if (error) console.error('getWater Supabase error:', error);
+        if (!error && data) {
+          const rawVal = data.glasses ?? 0;
+          const glasses = Number(rawVal > 30 ? Math.round(rawVal / 250) : rawVal) || 0;
+          const ml = Number(data.ml || glasses * 250);
+          this.localCache.water[date] = glasses;
+          saveLocalCache(this.localCache);
+          return { date, glasses, ml };
+        }
+      } catch (err) {
+        console.error('getWater Supabase exception:', err);
       }
-    } catch (err) {
-      console.error('getWater Supabase exception:', err);
     }
     const glasses = Number(this.localCache.water[date]) || 0;
     return { date, glasses, ml: glasses * 250 };
   }
 
   async setWater(date: string, glasses: number): Promise<{ date: string; glasses: number; ml: number }> {
-    const userId = this.token || 'guest';
+    const { userId, authUid, tokenUserId } = await this.resolveActiveUserId('setWater');
     const entryId = `${userId}_${date}`;
-    this.localCache.water[date] = glasses;
-    saveLocalCache(this.localCache);
 
     const waterData = {
       id: entryId,
@@ -2275,35 +2447,55 @@ class ApiService {
       updated_at: new Date().toISOString()
     };
 
-    this.notifySaveStatus('saving');
-    try {
-      await safeUpsert('water_entries', waterData);
-      this.notifySaveStatus('saved');
-    } catch (err) {
-      console.error('Error saving water entry:', err);
-      this.notifySaveStatus('error');
+    console.log('[water_entries] setWater write check:', {
+      entryId,
+      date,
+      payloadUserId: userId,
+      authUid,
+      tokenUserId,
+      matchesAuthUid: Boolean(authUid && userId === authUid),
+      glasses
+    });
+
+    if (!isLocalOnlyUserId(userId)) {
+      this.notifySaveStatus('saving');
+      try {
+        await safeUpsert('water_entries', waterData);
+        this.notifySaveStatus('saved');
+      } catch (err) {
+        console.error('Error saving water entry to Supabase (setWater):', err);
+        this.notifySaveStatus('error');
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          throw err;
+        }
+      }
     }
+
+    this.localCache.water[date] = glasses;
+    saveLocalCache(this.localCache);
     return { date, glasses, ml: glasses * 250 };
   }
 
   // Exercise
   async getExercise(date: string): Promise<{ date: string; items: ExerciseItem[] }> {
-    const userId = this.token || 'guest';
+    const { userId, authUid } = await this.resolveActiveUserId('getExercise');
     const entryId = `${userId}_${date}`;
-    try {
-      const { data, error } = await supabase
-        .from('exercise_entries')
-        .select('*')
-        .eq('id', entryId)
-        .maybeSingle();
-      if (error) console.error('getExercise Supabase error:', error);
-      if (!error && data && Array.isArray(data.items)) {
-        this.localCache.exercise[date] = data.items;
-        saveLocalCache(this.localCache);
-        return { date, items: data.items };
+    if (authUid && !isLocalOnlyUserId(userId)) {
+      try {
+        const { data, error } = await supabase
+          .from('exercise_entries')
+          .select('*')
+          .eq('id', entryId)
+          .maybeSingle();
+        if (error) console.error('getExercise Supabase error:', error);
+        if (!error && data && Array.isArray(data.items)) {
+          this.localCache.exercise[date] = data.items;
+          saveLocalCache(this.localCache);
+          return { date, items: data.items };
+        }
+      } catch (err) {
+        console.error('getExercise Supabase exception:', err);
       }
-    } catch (err) {
-      console.error('getExercise Supabase exception:', err);
     }
     return { date, items: this.localCache.exercise[date] || [] };
   }
@@ -2315,7 +2507,7 @@ class ApiService {
   }
 
   async addExercise(exercise: Omit<ExerciseItem, 'id' | 'userId' | 'createdAt'>): Promise<ExerciseItem> {
-    const userId = this.token || 'guest';
+    const { userId } = await this.resolveActiveUserId('addExercise');
     const date = exercise.date || formatLocalDate();
     const id = `ex_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const newItem: ExerciseItem = { ...exercise, id, userId, createdAt: Date.now() };
@@ -2324,19 +2516,24 @@ class ApiService {
     const updated = [...current.items, newItem];
     const entryId = `${userId}_${date}`;
 
-    this.notifySaveStatus('saving');
-    try {
-      await safeUpsert('exercise_entries', {
-        id: entryId,
-        user_id: userId,
-        date,
-        items: updated,
-        updated_at: new Date().toISOString()
-      });
-      this.notifySaveStatus('saved');
-    } catch (err) {
-      console.error('Error saving exercise entry:', err);
-      this.notifySaveStatus('error');
+    if (!isLocalOnlyUserId(userId)) {
+      this.notifySaveStatus('saving');
+      try {
+        await safeUpsert('exercise_entries', {
+          id: entryId,
+          user_id: userId,
+          date,
+          items: updated,
+          updated_at: new Date().toISOString()
+        });
+        this.notifySaveStatus('saved');
+      } catch (err) {
+        console.error('Error saving exercise entry to Supabase (addExercise):', err);
+        this.notifySaveStatus('error');
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          throw err;
+        }
+      }
     }
 
     this.localCache.exercise[date] = updated;
@@ -2345,7 +2542,7 @@ class ApiService {
   }
 
   async deleteExercise(id: string): Promise<{ success: boolean }> {
-    const userId = this.token || 'guest';
+    const { userId } = await this.resolveActiveUserId('deleteExercise');
     let targetDate = formatLocalDate();
     for (const d of Object.keys(this.localCache.exercise)) {
       if (this.localCache.exercise[d]?.some((it) => it.id === id)) {
@@ -2357,19 +2554,24 @@ class ApiService {
     const updated = current.items.filter((it) => it.id !== id);
     const entryId = `${userId}_${targetDate}`;
 
-    this.notifySaveStatus('saving');
-    try {
-      await safeUpsert('exercise_entries', {
-        id: entryId,
-        user_id: userId,
-        date: targetDate,
-        items: updated,
-        updated_at: new Date().toISOString()
-      });
-      this.notifySaveStatus('saved');
-    } catch (err) {
-      console.error('Error deleting exercise entry:', err);
-      this.notifySaveStatus('error');
+    if (!isLocalOnlyUserId(userId)) {
+      this.notifySaveStatus('saving');
+      try {
+        await safeUpsert('exercise_entries', {
+          id: entryId,
+          user_id: userId,
+          date: targetDate,
+          items: updated,
+          updated_at: new Date().toISOString()
+        });
+        this.notifySaveStatus('saved');
+      } catch (err) {
+        console.error('Error deleting exercise entry from Supabase (deleteExercise):', err);
+        this.notifySaveStatus('error');
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          throw err;
+        }
+      }
     }
 
     this.localCache.exercise[targetDate] = updated;
@@ -2379,28 +2581,30 @@ class ApiService {
 
   // Weight
   async getWeights(): Promise<{ items: WeightRecord[] }> {
-    const userId = this.token || 'guest';
-    try {
-      const { data, error } = await supabase
-        .from('weight_entries')
-        .select('*')
-        .eq('user_id', userId)
-        .order('date', { ascending: true });
-      if (error) console.error('getWeights Supabase error:', error);
-      if (!error && data && data.length > 0) {
-        const items: WeightRecord[] = data.map((d: any) => ({
-          id: d.id,
-          userId: d.user_id,
-          date: d.date,
-          weightKg: Number(d.weight_kg ?? d.weightKg ?? 0),
-          createdAt: new Date(d.created_at || Date.now()).getTime()
-        }));
-        this.localCache.weights[userId] = items;
-        saveLocalCache(this.localCache);
-        return { items };
+    const { userId, authUid } = await this.resolveActiveUserId('getWeights');
+    if (authUid && !isLocalOnlyUserId(userId)) {
+      try {
+        const { data, error } = await supabase
+          .from('weight_entries')
+          .select('*')
+          .eq('user_id', userId)
+          .order('date', { ascending: true });
+        if (error) console.error('getWeights Supabase error:', error);
+        if (!error && data && data.length > 0) {
+          const items: WeightRecord[] = data.map((d: any) => ({
+            id: d.id,
+            userId: d.user_id,
+            date: d.date,
+            weightKg: Number(d.weight_kg ?? d.weightKg ?? 0),
+            createdAt: new Date(d.created_at || Date.now()).getTime()
+          }));
+          this.localCache.weights[userId] = items;
+          saveLocalCache(this.localCache);
+          return { items };
+        }
+      } catch (err) {
+        console.error('getWeights Supabase exception:', err);
       }
-    } catch (err) {
-      console.error('getWeights Supabase exception:', err);
     }
 
     // Try server /api/weight
@@ -2426,26 +2630,41 @@ class ApiService {
   }
 
   async addWeight(date: string, weightKg: number): Promise<WeightRecord> {
-    const userId = this.token || 'guest';
+    const { userId, authUid, tokenUserId } = await this.resolveActiveUserId('addWeight');
     const id = `wt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const newRecord: WeightRecord = { id, userId, date, weightKg, createdAt: Date.now() };
 
-    this.notifySaveStatus('saving');
-    try {
-      await safeUpsert('weight_entries', {
-        id,
-        user_id: userId,
-        date,
-        weight_kg: weightKg,
-        created_at: new Date().toISOString()
-      });
-      this.notifySaveStatus('saved');
-    } catch (err) {
-      console.error('Error saving weight entry to Supabase:', err);
-      this.notifySaveStatus('error');
+    console.log('[weight_entries] addWeight write check:', {
+      id,
+      date,
+      weightKg,
+      payloadUserId: userId,
+      authUid,
+      tokenUserId,
+      matchesAuthUid: Boolean(authUid && userId === authUid)
+    });
+
+    if (!isLocalOnlyUserId(userId)) {
+      this.notifySaveStatus('saving');
+      try {
+        await safeUpsert('weight_entries', {
+          id,
+          user_id: userId,
+          date,
+          weight_kg: weightKg,
+          created_at: new Date().toISOString()
+        });
+        this.notifySaveStatus('saved');
+      } catch (err) {
+        console.error('Error saving weight entry to Supabase (addWeight):', err);
+        this.notifySaveStatus('error');
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          throw err;
+        }
+      }
     }
 
-    if (this.token && !this.token.startsWith('guest_')) {
+    if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       try {
         await fetch('/api/weight', {
           method: 'POST',
@@ -2464,14 +2683,19 @@ class ApiService {
   }
 
   async deleteWeight(id: string): Promise<{ success: boolean }> {
-    const userId = this.token || 'guest';
-    try {
-      await safeDelete('weight_entries', id);
-    } catch (err) {
-      console.error('Error deleting weight entry from Supabase:', err);
+    const { userId } = await this.resolveActiveUserId('deleteWeight');
+    if (!isLocalOnlyUserId(userId)) {
+      try {
+        await safeDelete('weight_entries', id, userId);
+      } catch (err) {
+        console.error('Error deleting weight entry from Supabase (deleteWeight):', err);
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          throw err;
+        }
+      }
     }
 
-    if (this.token && !this.token.startsWith('guest_')) {
+    if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       try {
         await fetch(`/api/weight/${id}`, {
           method: 'DELETE',
@@ -2854,24 +3078,26 @@ class ApiService {
 
   // Nutrition Plan
   async getPlan(): Promise<{ plan?: WeekPlan }> {
-    const userId = this.token || 'guest';
-    try {
-      const { data, error } = await supabase
-        .from('plans')
-        .select('*')
-        .eq('user_id', userId)
-        .maybeSingle();
-      if (error) console.error('getPlan Supabase error:', error);
-      if (!error && data?.plan) {
-        const plan = data.plan as WeekPlan;
-        if (!isLegacyNonMealDbPlan(plan)) {
-          this.localCache.plans[userId] = plan;
-          saveLocalCache(this.localCache);
-          return { plan };
+    const { userId, authUid } = await this.resolveActiveUserId('getPlan');
+    if (authUid && !isLocalOnlyUserId(userId)) {
+      try {
+        const { data, error } = await supabase
+          .from('plans')
+          .select('*')
+          .eq('user_id', userId)
+          .maybeSingle();
+        if (error) console.error('getPlan Supabase error:', error);
+        if (!error && data?.plan) {
+          const plan = data.plan as WeekPlan;
+          if (!isLegacyNonMealDbPlan(plan)) {
+            this.localCache.plans[userId] = plan;
+            saveLocalCache(this.localCache);
+            return { plan };
+          }
         }
+      } catch (err) {
+        console.error('getPlan Supabase exception:', err);
       }
-    } catch (err) {
-      console.error('getPlan Supabase exception:', err);
     }
 
     if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
@@ -2973,10 +3199,10 @@ class ApiService {
   }
 
   async savePlan(plan: WeekPlan): Promise<{ success: boolean; plan: WeekPlan }> {
-    const userId = this.token || 'guest';
+    const { userId } = await this.resolveActiveUserId('savePlan');
     this.localCache.plans[userId] = plan;
     saveLocalCache(this.localCache);
-    if (this.token && !this.token.startsWith('guest_')) {
+    if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
       fetch('/api/plan/save', {
         method: 'POST',
         headers: {
@@ -2988,15 +3214,17 @@ class ApiService {
         console.error('savePlan server sync error:', err);
       });
     }
-    try {
-      await safeUpsert('plans', {
-        id: userId,
-        user_id: userId,
-        plan,
-        updated_at: new Date().toISOString()
-      });
-    } catch (err) {
-      console.error('savePlan Supabase upsert error:', err);
+    if (!isLocalOnlyUserId(userId)) {
+      try {
+        await safeUpsert('plans', {
+          id: userId,
+          user_id: userId,
+          plan,
+          updated_at: new Date().toISOString()
+        });
+      } catch (err) {
+        console.error('savePlan Supabase upsert error:', err);
+      }
     }
     return { success: true, plan };
   }
@@ -3019,7 +3247,7 @@ class ApiService {
   }
 
   async updateProfile(updates: Partial<UserProfile>): Promise<UserProfile> {
-    const userId = this.token || 'guest';
+    const { userId, authUid } = await this.resolveActiveUserId('updateProfile');
     const current = await this.getProfile();
     const merged: UserProfile = { ...current.profile, ...updates };
 
@@ -3097,7 +3325,7 @@ class ApiService {
           last_login: new Date().toISOString()
         });
       }
-      if (this.token && !this.token.startsWith('guest_')) {
+      if (!isStaticGithubPagesHost() && this.token && !this.token.startsWith('guest_')) {
         fetch('/api/profile', {
           method: 'POST',
           headers: {
@@ -3109,9 +3337,11 @@ class ApiService {
           console.error('updateProfile /api/profile sync error:', err);
         });
       }
-      this.notifySaveStatus('saved');
+      if (authUid || !isUuid(userId)) {
+        this.notifySaveStatus('saved');
+      }
     } catch (err) {
-      console.error('Profile update notice:', err);
+      console.error('Profile update error:', err);
       this.notifySaveStatus('error');
     }
 
@@ -3147,19 +3377,25 @@ class ApiService {
   }
 
   async deleteAccount(_password?: string): Promise<{ success: boolean; message: string }> {
-    const userId = this.token;
-    if (userId && userId !== 'guest') {
+    const { userId, authUid } = await this.resolveActiveUserId('deleteAccount');
+    const targetId = authUid || userId;
+    if (targetId && !isLocalOnlyUserId(targetId)) {
       try {
-        await Promise.all([
-          ...(isUuid(userId) ? [supabase.from('profiles').delete().eq('id', userId)] : []),
-          supabase.from('plans').delete().eq('user_id', userId),
-          supabase.from('diary_entries').delete().eq('user_id', userId),
-          supabase.from('water_entries').delete().eq('user_id', userId),
-          supabase.from('exercise_entries').delete().eq('user_id', userId),
-          supabase.from('weight_entries').delete().eq('user_id', userId),
-          supabase.from('community_posts').delete().eq('user_id', userId),
+        const results = await Promise.all([
+          ...(isUuid(targetId) ? [supabase.from('profiles').delete().eq('id', targetId)] : []),
+          supabase.from('plans').delete().eq('user_id', targetId),
+          supabase.from('diary_entries').delete().eq('user_id', targetId),
+          supabase.from('water_entries').delete().eq('user_id', targetId),
+          supabase.from('exercise_entries').delete().eq('user_id', targetId),
+          supabase.from('weight_entries').delete().eq('user_id', targetId),
+          supabase.from('community_posts').delete().eq('user_id', targetId),
           supabase.auth.signOut()
         ]);
+        for (const r of results) {
+          if (r && 'error' in r && r.error) {
+            console.error('deleteAccount Supabase delete error:', r.error);
+          }
+        }
       } catch (err) {
         console.error('Error during full account deletion:', err);
       }
@@ -3661,30 +3897,8 @@ class ApiService {
   async setAdminMaintenance(): Promise<any> {
     return { success: true };
   }
-  async getUsdaStatus(): Promise<{ available: boolean }> {
-    return { available: true };
-  }
-  async searchUsda(query: string, _storeFilter?: string): Promise<{ available: boolean; foods: any[]; error?: string }> {
-    const q = query.toLowerCase();
-    const matched = BUILTIN_FOODS.filter(
-      (f) => f.name.toLowerCase().includes(q) || f.aliases.some((a) => a.toLowerCase().includes(q))
-    ).map((f) => ({
-      fdcId: f.name,
-      description: f.name,
-      foodNutrients: [
-        { nutrientName: 'Energy', value: f.calories, unitName: 'KCAL' },
-        { nutrientName: 'Protein', value: f.protein, unitName: 'G' },
-        { nutrientName: 'Carbohydrate, by difference', value: f.carbs, unitName: 'G' },
-        { nutrientName: 'Total lipid (fat)', value: f.fat, unitName: 'G' }
-      ]
-    }));
-    return { available: true, foods: matched };
-  }
   async verifyAdminPassword(_p: string): Promise<boolean> {
     return true;
-  }
-  async saveAdminUsdaKey(): Promise<any> {
-    return { success: true };
   }
 
   async saveMealDirect(mealName: string, items: Array<{
@@ -4107,7 +4321,7 @@ class ApiService {
       : `usr_${cleanUsername.replace(/[^a-z0-9_]/g, '_')}`;
 
     try {
-      await Promise.all([
+      const results = await Promise.all([
         ...(isUuid(targetUserId) ? [supabase.from('profiles').delete().eq('id', targetUserId)] : []),
         supabase.from('plans').delete().eq('user_id', targetUserId),
         supabase.from('diary_entries').delete().eq('user_id', targetUserId),
@@ -4116,6 +4330,11 @@ class ApiService {
         supabase.from('weight_entries').delete().eq('user_id', targetUserId),
         supabase.from('community_posts').delete().eq('user_id', targetUserId)
       ]);
+      for (const r of results) {
+        if (r && 'error' in r && r.error) {
+          console.error('devDeleteUser Supabase delete error:', r.error);
+        }
+      }
     } catch (err) {
       console.error('Error in devDeleteUser:', err);
     }

@@ -87,8 +87,6 @@ import {
   restoreMealTemplate,
   getPlan,
   savePlan,
-  setUsdaApiKey,
-  hasUsdaApiKey,
   exportUserData,
   clearUserData,
   deleteUserAccount,
@@ -155,7 +153,7 @@ import {
 import { validateUsername, validatePasswordRules, getPasswordStrength } from './src/utils/validation.js';
 import { formatLocalDate, addDaysLocal } from './src/utils/dateUtils.js';
 import { parseIngredientLine } from './src/server/foodData.js';
-import { searchUsdaFoods, searchUsdaFdcPer100g } from './src/server/usda.js';
+import { buildExactFoodSearchPrompt, parseGeminiNutritionResponse } from './src/utils/foodSearch.js';
 import { generateWeekPlanWithGemini } from './src/server/aiPlanner.js';
 import {
   parseVoiceMealWithGemini,
@@ -219,7 +217,6 @@ app.use(
           "https://*.firebaseio.com",
           "https://*.googleapis.com",
           "https://generativelanguage.googleapis.com",
-          "https://api.nal.usda.gov",
           "https://world.openfoodfacts.org",
           "https://www.themealdb.com",
           "https://themealdb.com"
@@ -2698,19 +2695,6 @@ app.post('/api/recipes/parse-line', authenticateUser, async (req, res) => {
   try {
     const { line } = req.body;
     const parsed = parseIngredientLine(line || '');
-
-    if (parsed.needsUsdaLookup && hasUsdaApiKey() && !parsed.isVague) {
-      const usda = await searchUsdaFoods(parsed.name);
-      if (usda.foods && usda.foods.length > 0) {
-        const best = usda.foods[0];
-        const factor = parsed.calculatedGrams / 100;
-        parsed.calories = Math.round(best.calories * factor);
-        parsed.protein = Math.round(best.protein * factor * 10) / 10;
-        parsed.fat = Math.round(best.fat * factor * 10) / 10;
-        parsed.carbs = Math.round(best.carbs * factor * 10) / 10;
-      }
-    }
-
     res.json(parsed);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -3038,58 +3022,29 @@ app.post('/api/admin/maintenance', (req, res) => {
   res.json({ success: true, maintenance: state });
 });
 
-// ------------------- USDA FOODDATA CENTRAL SEARCH -------------------
-app.get('/api/usda/status', (req, res) => {
-  res.json({ available: hasUsdaApiKey() });
-});
-
-app.post('/api/usda/search', authenticateUser, async (req, res) => {
-  const { query, storeFilter } = req.body;
-  if (!query || !query.trim()) {
-    res.status(400).json({ error: 'Search query required' });
-    return;
-  }
-
-  const result = await searchUsdaFoods(query, storeFilter);
-  res.json(result);
-});
-
-app.post('/api/usda/fdc-search', async (req, res) => {
+// ------------------- GOOGLE SEARCH GROUNDING FOOD LOOKUP -------------------
+app.post('/api/food/search', async (req, res) => {
   const ip = getClientIp(req);
-  if (!checkRateLimit(`usda_ip:${ip}`, 40, 60_000)) {
-    res.status(200).json({ error: 'rate_limit' });
-    return;
-  }
-  const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
-  if (!query) {
-    res.json({ foods: [] });
-    return;
-  }
-  const result = await searchUsdaFdcPer100g(query);
-  res.json(result);
-});
-
-app.post('/api/food/search-web', async (req, res) => {
-  const ip = getClientIp(req);
-  if (!checkRateLimit(`food_web_search:${ip}`, 30, 60_000)) {
+  if (!checkRateLimit(`food_search:${ip}`, 30, 60_000)) {
     res.status(429).json({ error: 'rate_limit' });
     return;
   }
 
-  const { query, quantity, foodName } = req.body || {};
-  const effectiveFoodName = String(foodName || query || '').trim();
-  const effectiveQuantity = String(quantity || '100g').trim();
-  const cacheKey = String(query || `${effectiveQuantity} ${effectiveFoodName}`).trim().toLowerCase();
+  const userInput = typeof req.body?.query === 'string'
+    ? req.body.query.trim()
+    : typeof req.body?.userInput === 'string'
+    ? req.body.userInput.trim()
+    : '';
 
-  if (!effectiveFoodName) {
+  if (!userInput) {
     res.status(400).json({ error: 'missing_query' });
     return;
   }
 
+  const cacheKey = `v2:${userInput.toLowerCase()}`;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const supabaseUrl = process.env.VITE_SUPABASE_URL || 'https://pyiljwilbxgkrkynmejg.supabase.co';
 
-  // 1. Check food_cache if Supabase is reachable
   if (serviceKey && supabaseUrl) {
     try {
       const { createClient } = await import('@supabase/supabase-js');
@@ -3102,7 +3057,7 @@ app.post('/api/food/search-web', async (req, res) => {
         .eq('query', cacheKey)
         .maybeSingle();
 
-      if (!cacheErr && cached?.result && cached?.created_at) {
+      if (!cacheErr && cached?.result && cached?.created_at && typeof cached.result.text === 'string') {
         const ageMs = Date.now() - new Date(cached.created_at).getTime();
         const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
         if (ageMs < SEVEN_DAYS_MS) {
@@ -3128,68 +3083,23 @@ app.post('/api/food/search-web', async (req, res) => {
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
     });
 
-    const promptText = `Search the web for the nutrition facts of ${effectiveQuantity} of ${effectiveFoodName}. Prefer USDA, FatSecret, Nutritionix, MyFitnessPal. If from a recipe blog, note the portion is an estimate. Return ONLY JSON: {name, kcal, protein, carbs, fat, source_url, source_name, confidence: high|medium|low}`;
-
+    const promptText = buildExactFoodSearchPrompt(userInput);
     const geminiRes = await ai.models.generateContent({
-      model: 'gemini-2.0-flash',
+      model: 'gemini-4-hydrogen',
       contents: promptText,
       config: {
         tools: [{ googleSearch: {} }]
       }
     });
 
-    const rawText = geminiRes.text || '';
-    const groundingChunks = geminiRes.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-    const webChunks = groundingChunks
-      .map((c: any) => c?.web)
-      .filter((w: any) => Boolean(w && w.uri));
+    const rawText = geminiRes.text || 'No reliable nutrition data found for this food.';
+    const groundingChunks = (geminiRes.candidates?.[0]?.groundingMetadata?.groundingChunks || []) as Array<{
+      web?: { uri?: string; title?: string };
+    }>;
 
-    let parsed: any = {};
-    const stripped = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-    try {
-      parsed = JSON.parse(stripped);
-    } catch {
-      const match = stripped.match(/\{[\s\S]*\}/);
-      if (match) {
-        try {
-          parsed = JSON.parse(match[0]);
-        } catch {}
-      }
-    }
+    const result = parseGeminiNutritionResponse(rawText, groundingChunks);
 
-    const sourceUrl = String(parsed.source_url || webChunks[0]?.uri || '').trim();
-    let hostname = '';
-    try {
-      hostname = new URL(sourceUrl.startsWith('http') ? sourceUrl : `https://${sourceUrl}`).hostname.toLowerCase();
-    } catch {}
-
-    const highDomains = ['usda.gov', 'fatsecret.com', 'nutritionix.com', 'myfitnesspal.com', 'nhs.uk', 'cdc.gov'];
-    const mediumDomains = ['allrecipes.com', 'bbcgoodfood.com', 'seriouseats.com', 'foodnetwork.com'];
-
-    let confidence: 'high' | 'medium' | 'low' = 'low';
-    if (highDomains.some((d) => hostname === d || hostname.endsWith('.' + d))) {
-      confidence = 'high';
-    } else if (mediumDomains.some((d) => hostname === d || hostname.endsWith('.' + d))) {
-      confidence = 'medium';
-    }
-
-    let sourceName = String(parsed.source_name || webChunks[0]?.title || '').trim();
-    if (!sourceName && hostname) {
-      sourceName = hostname.replace(/^www\./i, '');
-    }
-
-    const result = {
-      name: String(parsed.name || effectiveFoodName).trim(),
-      kcal: Math.max(0, Math.round(Number(parsed.kcal ?? parsed.calories ?? 0) || 0)),
-      protein: Math.max(0, Math.round((Number(parsed.protein ?? 0) || 0) * 10) / 10),
-      carbs: Math.max(0, Math.round((Number(parsed.carbs ?? parsed.carbohydrates ?? 0) || 0) * 10) / 10),
-      fat: Math.max(0, Math.round((Number(parsed.fat ?? 0) || 0) * 10) / 10),
-      source_url: sourceUrl,
-      source_name: sourceName || 'Web Search',
-      confidence
-    };
-
-    if (serviceKey && supabaseUrl) {
+    if (serviceKey && supabaseUrl && result.text && !/no reliable nutrition data found/i.test(result.text)) {
       try {
         const { createClient } = await import('@supabase/supabase-js');
         const sb = createClient(supabaseUrl, serviceKey.trim(), {
@@ -3206,7 +3116,7 @@ app.post('/api/food/search-web', async (req, res) => {
 
     res.json(result);
   } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Web food search error' });
+    res.status(500).json({ error: err?.message || 'Food search error' });
   }
 });
 
@@ -3262,26 +3172,6 @@ app.post('/api/admin/verify', (req, res) => {
     return;
   }
   res.json({ valid: true });
-});
-
-app.post('/api/admin/save-usda-key', (req, res) => {
-  const { password, apiKey } = req.body;
-  if (!password || !timingSafeEqualString(String(password), ADMIN_PASSWORD)) {
-    res.status(404).json({ error: 'Not found' });
-    return;
-  }
-
-  if (!apiKey || typeof apiKey !== 'string' || apiKey.trim().length === 0) {
-    res.status(400).json({ error: 'Invalid API key provided' });
-    return;
-  }
-
-  setUsdaApiKey(apiKey.trim());
-
-  res.json({
-    success: true,
-    message: 'Saved. You can close this page.'
-  });
 });
 
 // ------------------- DEV MIDDLEWARE & STATIC SERVING -------------------

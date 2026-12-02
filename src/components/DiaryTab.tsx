@@ -1770,9 +1770,14 @@ export const DiaryTab: React.FC<DiaryTabProps> = ({ onNavigateToFitness }) => {
                             {
                               label: 'Log again tomorrow',
                               onClick: async () => {
-                                await logFoodAgainTomorrow(item);
-                                setCopyStatus(`Logged "${item.name}" for tomorrow`);
-                                setTimeout(() => setCopyStatus(null), 2500);
+                                try {
+                                  await logFoodAgainTomorrow(item);
+                                  setCopyStatus(`Logged "${item.name}" for tomorrow`);
+                                  setTimeout(() => setCopyStatus(null), 2500);
+                                } catch (err: any) {
+                                  console.error('Failed to log food again tomorrow:', err);
+                                  showErrorToast(err?.message || 'Could not schedule food for tomorrow.');
+                                }
                               }
                             },
                             {
