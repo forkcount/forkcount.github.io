@@ -1090,6 +1090,9 @@ export const ReportsTab: React.FC = () => {
                   setIsEditingTarget(false);
                   setTargetSaveSuccess(true);
                   setTimeout(() => setTargetSaveSuccess(false), 3000);
+                } catch (err: any) {
+                  console.error('Failed to update calorie target in ReportsTab:', err);
+                  showErrorToast(err?.message || 'Could not save daily calorie target.');
                 } finally {
                   setIsSavingTarget(false);
                 }
@@ -1168,6 +1171,9 @@ export const ReportsTab: React.FC = () => {
                     setIsEditingTarget(false);
                     setTargetSaveSuccess(true);
                     setTimeout(() => setTargetSaveSuccess(false), 3000);
+                  } catch (err: any) {
+                    console.error('Failed to save safe BMR target in ReportsTab:', err);
+                    showErrorToast(err?.message || 'Could not save daily calorie target.');
                   } finally {
                     setIsSavingTarget(false);
                   }
@@ -1214,6 +1220,9 @@ export const ReportsTab: React.FC = () => {
                       setIsEditingTarget(false);
                       setTargetSaveSuccess(true);
                       setTimeout(() => setTargetSaveSuccess(false), 3000);
+                    } catch (err: any) {
+                      console.error('Failed to override BMR target in ReportsTab:', err);
+                      showErrorToast(err?.message || 'Could not save override calorie target.');
                     } finally {
                       setIsSavingTarget(false);
                     }

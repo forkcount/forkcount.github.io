@@ -377,9 +377,10 @@ Deno.serve(async (req: Request) => {
       tools: [{ googleSearch: {} }],
     };
 
-    const modelsToTry = ['gemini-4-hydrogen', 'gemini-3-flash-preview', 'gemini-flash-latest'];
+    const modelsToTry = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
     let geminiData: any = null;
     let lastStatus = 500;
+    let lastErrorDetail = '';
 
     for (const modelName of modelsToTry) {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(
@@ -395,14 +396,24 @@ Deno.serve(async (req: Request) => {
       if (res.ok) {
         geminiData = await res.json();
         break;
+      } else {
+        const errBody = await res.text().catch(() => '');
+        lastErrorDetail = errBody;
+        console.error(`search-food Gemini call failed (${modelName}, status=${res.status}):`, errBody);
       }
     }
 
     if (!geminiData) {
-      return new Response(JSON.stringify({ error: `gemini_error_${lastStatus}` }), {
-        status: 502,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      });
+      return new Response(
+        JSON.stringify({
+          error: `gemini_error_${lastStatus}`,
+          detail: lastErrorDetail || `Gemini API returned status ${lastStatus}`,
+        }),
+        {
+          status: 502,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        }
+      );
     }
 
     const candidate = geminiData?.candidates?.[0];

@@ -451,7 +451,10 @@ export const MeTab: React.FC<MeTabProps> = ({
       // ignore
     }
     setFormData(prev => ({ ...prev, themeMode: mode }));
-    await updateUserProfile({ themeMode: mode });
+    updateUserProfile({ themeMode: mode }).catch((err: any) => {
+      console.error('Theme mode save error:', err);
+      showErrorToast(err?.message || 'Could not save theme preference.');
+    });
   };
 
   const cancelPendingVictorySpellcheck = () => {
@@ -1185,7 +1188,12 @@ export const MeTab: React.FC<MeTabProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => updateUserProfile({ targetsUpdatedFromWeight: false })}
+              onClick={() => {
+                updateUserProfile({ targetsUpdatedFromWeight: false }).catch((err: any) => {
+                  console.error('Dismiss weight target note error:', err);
+                  showErrorToast(err?.message || 'Could not dismiss notice.');
+                });
+              }}
               className="text-teal-400 hover:text-teal-200 text-xs px-2 py-0.5 rounded hover:bg-teal-900/40"
               title="Dismiss"
             >
@@ -1729,7 +1737,10 @@ export const MeTab: React.FC<MeTabProps> = ({
                 ...prev,
                 unitSystem: nextUnit
               }));
-              updateUserProfile({ unitSystem: nextUnit });
+              updateUserProfile({ unitSystem: nextUnit }).catch((err: any) => {
+                console.error('Unit system save error:', err);
+                showErrorToast(err?.message || 'Could not save unit preference.');
+              });
             }}
             className="px-2.5 py-1 bg-zinc-950 border border-zinc-800 rounded-lg text-xs font-mono text-teal-400 hover:border-zinc-700 transition-colors"
           >
@@ -2061,7 +2072,10 @@ export const MeTab: React.FC<MeTabProps> = ({
               onChange={(e) => {
                 const nextDiet = e.target.value;
                 setFormData((p) => ({ ...p, diet: nextDiet }));
-                void updateUserProfile({ diet: nextDiet, exclusions: formData.exclusions || [] });
+                updateUserProfile({ diet: nextDiet, exclusions: formData.exclusions || [] }).catch((err: any) => {
+                  console.error('Diet preference save error:', err);
+                  showErrorToast(err?.message || 'Could not save dietary preference.');
+                });
               }}
               className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-teal-500"
             >
@@ -2099,7 +2113,10 @@ export const MeTab: React.FC<MeTabProps> = ({
                         ? currentEx.filter((x) => x.toLowerCase() !== item.toLowerCase())
                         : [...currentEx, item];
                       setFormData((p) => ({ ...p, exclusions: nextEx }));
-                      void updateUserProfile({ diet: formData.diet || 'none', exclusions: nextEx });
+                      updateUserProfile({ diet: formData.diet || 'none', exclusions: nextEx }).catch((err: any) => {
+                        console.error('Dietary exclusions save error:', err);
+                        showErrorToast(err?.message || 'Could not save dietary exclusions.');
+                      });
                     }}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
                       active

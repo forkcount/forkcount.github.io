@@ -440,6 +440,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
       const { data: { session } } = await supabase.auth.getSession();
       const currentUserId = session?.user?.id || userId;
       const currentEmail = session?.user?.email || '';
+      const isValidUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(currentUserId || '');
+      if (!isValidUuid) {
+        throw new Error('Your session is not authenticated. Please sign in again.');
+      }
 
       const { error } = await supabase.from('profiles').upsert({
         id: currentUserId,
@@ -454,6 +458,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthComplete }) => {
 
       setFlowStage('step1_basic');
     } catch (err: any) {
+      console.error('OAuth username setup failed:', err);
       setErrorMsg(err.message || 'Failed to set username. Please try again.');
     } finally {
       setIsLoading(false);

@@ -462,6 +462,7 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
 
     try {
       let payload: FoodSearchResponse | null = null;
+      let actualSearchError = '';
       const { data: edgeData, error: edgeErr } = await supabase.functions.invoke('search-food', {
         body: { query: trimmed }
       });
@@ -469,6 +470,43 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
       if (!edgeErr && edgeData && typeof edgeData.text === 'string') {
         payload = edgeData as FoodSearchResponse;
       } else {
+        if (edgeErr) {
+          let statusCode: number | undefined;
+          let responseBody: any = null;
+          try {
+            const ctx = (edgeErr as any)?.context;
+            if (ctx && typeof ctx.status === 'number') {
+              statusCode = ctx.status;
+            }
+            if (ctx && typeof ctx.clone === 'function') {
+              const cloned = ctx.clone();
+              responseBody = await cloned.json().catch(async () => await ctx.clone().text().catch(() => null));
+            }
+          } catch (ctxErr) {
+            console.error('search-food error context parse failed:', ctxErr);
+          }
+          console.error('search-food Edge Function error:', {
+            error: edgeErr,
+            name: edgeErr?.name,
+            message: edgeErr?.message,
+            statusCode,
+            responseBody,
+            edgeData
+          });
+          const bodyMsg =
+            typeof responseBody === 'string'
+              ? responseBody
+              : responseBody?.detail || responseBody?.message || responseBody?.error || '';
+          const statusLabel = statusCode ? `HTTP ${statusCode}` : '';
+          actualSearchError = [statusLabel, bodyMsg || edgeErr?.message].filter(Boolean).join(' — ');
+        } else if (edgeData && typeof (edgeData as any)?.error === 'string') {
+          console.error('search-food returned error payload:', edgeData);
+          actualSearchError = (edgeData as any).detail || (edgeData as any).error;
+        } else {
+          console.error('search-food returned unexpected payload:', edgeData);
+          actualSearchError = 'Unexpected empty response from search-food Edge Function.';
+        }
+
         const isLocalDev =
           typeof window !== 'undefined' &&
           (window.location.hostname === 'localhost' ||
@@ -486,6 +524,12 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
             if (fbData && typeof fbData.text === 'string') {
               payload = fbData as FoodSearchResponse;
             }
+          } else {
+            const fbErr = await fallbackRes.json().catch(() => ({}));
+            console.error('Local /api/food/search fallback failed:', fallbackRes.status, fbErr);
+            if (!actualSearchError) {
+              actualSearchError = `HTTP ${fallbackRes.status} — ${fbErr?.error || 'Local food search failed'}`;
+            }
           }
         }
       }
@@ -499,7 +543,11 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
         applyFoodSearchResult(trimmed, payload);
       } else {
         setFoodSearchResult(null);
-        setFoodSearchError('Could not complete food search. Please try again.');
+        setFoodSearchError(
+          actualSearchError
+            ? `Food search error: ${actualSearchError}`
+            : 'Food search failed: Edge Function search-food returned no result.'
+        );
       }
     } catch (searchErr: any) {
       console.error('Google Search food lookup failed:', searchErr);
@@ -1039,15 +1087,6 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
 
           <div className="flex items-center gap-1.5">
             <button
-              type="button"
-              onClick={() => setIsBarcodeOpen(true)}
-              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/30 text-teal-300 flex items-center gap-1.5 text-xs font-medium transition-colors"
-              title="Scan barcode"
-            >
-              <Scan className="w-3.5 h-3.5" />
-              <span>Scan Barcode</span>
-            </button>
-            <button
               onClick={onClose}
               className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 transition-colors"
               aria-label="Close"
@@ -1343,8 +1382,6 @@ export const AddFoodModal: React.FC<AddFoodModalProps> = ({ isOpen, onClose, def
                   isListening={isListening}
                   speechSupported={speechSupported}
                   onToggleSpeech={toggleSpeechRecognition}
-                  onTakePhoto={() => foodPhotoInputRef.current?.click()}
-                  isAnalyzingPhoto={isAnalyzingFoodPhoto}
                 />
 
                 {/* Quick Camera & Barcode Row directly next to Smart AI Input */}

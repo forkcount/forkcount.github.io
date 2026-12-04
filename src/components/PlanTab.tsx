@@ -918,7 +918,10 @@ export const PlanTab: React.FC = () => {
                   onChange={(e) => {
                     const v = Number(e.target.value) || 80;
                     setWeeklyBudgetLimit(v);
-                    updateUserProfile({ weeklyBudget: v });
+                    updateUserProfile({ weeklyBudget: v }).catch((err: any) => {
+                      console.error('Weekly budget save error:', err);
+                      showErrorToast(err?.message || 'Could not save weekly budget preference.');
+                    });
                   }}
                   className="w-16 bg-zinc-950 border border-zinc-800 rounded-lg px-2 py-1 text-xs font-mono text-zinc-100 text-right"
                 />

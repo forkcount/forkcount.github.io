@@ -105,14 +105,21 @@ export function calculateFormulaCalorieTarget(profile: UserProfile): number {
     recomp: 0
   };
 
+  const minCalorieFloor =
+    profile.gender === 'female'
+      ? 1200
+      : profile.gender === 'male'
+        ? 1500
+        : 1350;
+
   const selectedKey = (profile.goalSpeed || profile.goal || 'maintain').toLowerCase();
   if (!(selectedKey in speedAdjustments)) {
-    return Math.round(tdee);
+    return Math.max(minCalorieFloor, Math.round(tdee));
   }
 
   // Ensure slow, medium, fast produce distinct targets by applying exact deficit from maintenance
   const adjustment = speedAdjustments[selectedKey] ?? 0;
-  const target = Math.max(600, Math.round(tdee + adjustment));
+  const target = Math.max(minCalorieFloor, Math.round(tdee + adjustment));
 
   return target;
 }

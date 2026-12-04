@@ -7,6 +7,7 @@ import { AuthModal } from './components/AuthModal.js';
 import { OnboardingModal } from './components/OnboardingModal.js';
 import { WeeklyRecapModal } from './components/WeeklyRecapModal.js';
 import { ApologyModal } from './components/ApologyModal.js';
+import { FeedbackRatingModal } from './components/FeedbackRatingModal.js';
 import { LegalFooter } from './components/LegalFooter.js';
 import { DesktopScrollbar } from './components/DesktopScrollbar.js';
 import { ErrorBoundary } from './components/ErrorBoundary.js';
@@ -383,6 +384,7 @@ const MainAppContent: React.FC<MainAppContentProps> = ({
       <FirstRunTooltips />
       {!isGuest && <WeeklyRecapModal />}
       {Boolean(profile) && <ApologyModal />}
+      <FeedbackRatingModal />
       <AuthModal
         onAuthComplete={() => {
           setCurrentTab('diary');

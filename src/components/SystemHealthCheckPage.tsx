@@ -164,49 +164,44 @@ export const SystemHealthCheckPage: React.FC<SystemHealthCheckPageProps> = ({ on
         );
       }
       const todayStr = formatLocalDate();
-      const testId = `${activeSessionUserId}_healthcheck_${Date.now()}`;
       const testPayload = {
-        id: testId,
         user_id: activeSessionUserId,
         date: todayStr,
-        items: [
-          {
-            id: `hc_item_${Date.now()}`,
-            userId: activeSessionUserId,
-            date: todayStr,
-            mealType: 'snack',
-            name: '__health_check_test__',
-            calories: 0,
-            protein: 0,
-            carbs: 0,
-            fat: 0,
-            serving: '1 test',
-            createdAt: Date.now()
-          }
-        ],
-        updated_at: new Date().toISOString()
+        meal: 'snack',
+        food_name: '__health_check_test__',
+        grams: 1,
+        kcal: 0,
+        protein: 0,
+        carbs: 0,
+        fat: 0
       };
 
       console.log('[SystemHealthCheck diary_entries] Step 1 INSERT payload:', {
-        id: testId,
-        user_id: testPayload.user_id,
+        ...testPayload,
         auth_uid: activeSessionUserId,
         matchesAuthUid: testPayload.user_id === activeSessionUserId
       });
 
-      // Step 1: INSERT
-      const { error: insertErr } = await supabase.from('diary_entries').insert(testPayload);
+      // Step 1: INSERT (let Postgres generate the UUID id)
+      const { data: insertedRow, error: insertErr } = await supabase
+        .from('diary_entries')
+        .insert(testPayload)
+        .select('id, user_id, date, meal, food_name, grams, kcal, protein, carbs, fat, created_at')
+        .single();
       if (insertErr) {
         console.error('SystemHealthCheck diary Step 1 (INSERT) failed:', insertErr);
         throw new Error(`Step 1 (INSERT) failed: ${formatSupabaseError(insertErr)}`);
       }
-      insertedTestId = testId;
+      if (!insertedRow?.id) {
+        throw new Error('Step 1 (INSERT) succeeded but did not return generated UUID id.');
+      }
+      insertedTestId = String(insertedRow.id);
 
       // Step 2: READ BACK
       const { data: readBackRow, error: readErr } = await supabase
         .from('diary_entries')
-        .select('id, user_id, date, items, updated_at')
-        .eq('id', testId)
+        .select('id, user_id, date, meal, food_name, grams, kcal, protein, carbs, fat, created_at')
+        .eq('id', insertedTestId)
         .eq('user_id', activeSessionUserId)
         .maybeSingle();
 
@@ -216,7 +211,7 @@ export const SystemHealthCheckPage: React.FC<SystemHealthCheckPageProps> = ({ on
       }
       if (!readBackRow) {
         throw new Error(
-          `Step 2 (READ BACK) failed: Row "${testId}" was inserted but SELECT returned null (check SELECT RLS policy on diary_entries).`
+          `Step 2 (READ BACK) failed: Row "${insertedTestId}" was inserted but SELECT returned null (check SELECT RLS policy on diary_entries).`
         );
       }
       if (readBackRow.user_id !== activeSessionUserId) {
@@ -229,12 +224,13 @@ export const SystemHealthCheckPage: React.FC<SystemHealthCheckPageProps> = ({ on
       const { error: deleteErr } = await supabase
         .from('diary_entries')
         .delete()
-        .eq('id', testId)
+        .eq('id', insertedTestId)
         .eq('user_id', activeSessionUserId);
       if (deleteErr) {
         console.error('SystemHealthCheck diary Step 3 (DELETE) failed:', deleteErr);
         throw new Error(`Step 3 (DELETE) failed: ${formatSupabaseError(deleteErr)}`);
       }
+      const deletedId = insertedTestId;
       insertedTestId = null;
 
       const latencyMs = Math.round(performance.now() - diaryStart);
@@ -244,7 +240,7 @@ export const SystemHealthCheckPage: React.FC<SystemHealthCheckPageProps> = ({ on
         description: 'Inserts a temporary row into public.diary_entries, reads it back, and deletes it.',
         status: 'pass',
         latencyMs,
-        detail: `Inserted, read back (${Array.isArray(readBackRow.items) ? readBackRow.items.length : 0} item), and deleted row (${testId}) for user_id=${activeSessionUserId} in ${latencyMs}ms.`
+        detail: `Inserted, read back (${readBackRow.food_name}), and deleted UUID row (${deletedId}) for user_id=${activeSessionUserId} in ${latencyMs}ms.`
       });
     } catch (err: any) {
       if (insertedTestId && activeSessionUserId) {
